@@ -1,0 +1,41 @@
+[
+  {
+    "event": "commented",
+    "created_at": "2026-08-31T19:20:33Z",
+    "body": "It looks like the examples repo listed at the bottom of that page doesn't actually include the referenced example.",
+    "html_url": "https://github.com/pallets/flask/issues/6146#issuecomment-5483308783",
+    "actor": {
+      "login": "davidism"
+    }
+  },
+  {
+    "actor": {
+      "login": "alorentiar"
+    },
+    "created_at": "2026-09-05T05:36:38Z",
+    "source": {
+      "type": "issue",
+      "issue": {
+        "html_url": "https://github.com/pallets/flask/pull/6150",
+        "number": 6150,
+        "title": "[rejected AI] add Cloudflare Workers to hosting platforms list",
+        "state": "closed",
+        "pull_request": {
+          "url": "https://api.github.com/repos/pallets/flask/pulls/6150",
+          "html_url": "https://github.com/pallets/flask/pull/6150",
+          "merged_at": null
+        }
+      }
+    },
+    "event": "cross-referenced"
+  },
+  {
+    "event": "commented",
+    "created_at": "2026-12-18T10:00:00Z",
+    "body": "I’ll take this and work on the hosting documentation.",
+    "html_url": "https://github.com/pallets/flask/issues/6146#issuecomment-fixture",
+    "actor": {
+      "login": "fixture-contributor"
+    }
+  }
+]
