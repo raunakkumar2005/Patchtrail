@@ -20,6 +20,16 @@ from agent_cli.types import Message
 from agent_cli.ui.app import PlainTerminalUI, create_terminal_ui
 from agent_cli.ui.theme import THEMES, UIConfigStore
 
+API_KEY_HELP = """
+1. Create a free key: https://aistudio.google.com/app/apikey
+2. Set it in this terminal:
+     PowerShell:   $env:GEMINI_API_KEY = "your-key"
+     macOS/Linux:  export GEMINI_API_KEY="your-key"
+3. Run patchtrail again.
+
+To keep the key out of your shell history, see "Quick start" in the README.
+"""
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -115,7 +125,8 @@ def main() -> None:
     try:
         llm = GeminiClient.from_environment(debug=args.debug_http)
     except ValueError as exc:
-        parser.error(str(exc))
+        # Usually a first run, so explain the fix instead of printing usage.
+        parser.exit(2, f"{exc}\n{API_KEY_HELP}")
 
     config_store = UIConfigStore()
     try:
@@ -128,7 +139,7 @@ def main() -> None:
             project_root,
             os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             palette,
-            permission_mode="custom rules" if args.permissions else "ask/auto-read",
+            permission_mode="custom permissions" if args.permissions else "",
             config_store=config_store,
         )
     except (OSError, ValueError) as exc:
@@ -198,6 +209,7 @@ def main() -> None:
         confirm_external_send=ui.confirm_external_send,
         usage_callback=agent.record_external_usage,
         is_cancelled=ui.is_cancelled,
+        on_progress=getattr(ui, "show_progress", None),
     )
     register_summary_tool(registry, summary_pipeline)
     register_prep_tools(registry, project_root=project_root)

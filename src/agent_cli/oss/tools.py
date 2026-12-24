@@ -271,7 +271,7 @@ def register_prep_tools(
 
     registry.register(
         "OSSPlan",
-        "Create or switch to a local branch and rank relevant files using issue terms, symbols, test links, imports, co-change history, and recent changes. Read likely tests first. Returns at most 10 concise candidates; request file contents in a later call using requested_files (maximum 20 paths, 4,000-token total cap).",
+        "Create or switch to a local branch and rank relevant source, test, docs, and config files using issue terms, defined names, test links, and co-change history. Read likely tests first. Returns at most 10 concise candidates; request file contents in a later call using requested_files (maximum 20 paths, 4,000-token total cap).",
         {
             "type": "object",
             "properties": {

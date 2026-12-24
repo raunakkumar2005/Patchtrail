@@ -72,7 +72,8 @@ class GeminiClient:
                             self._wait_before_retry(response, attempt)
                             continue
                         raise LLMError(
-                            f"Gemini returned HTTP {response.status_code}: {body}"
+                            f"Gemini returned HTTP {response.status_code}: "
+                            f"{self._error_detail(body)}"
                         )
 
                     for line in response.iter_lines():
@@ -103,6 +104,15 @@ class GeminiClient:
                 raise LLMError(f"Gemini request failed: {exc}") from exc
 
         raise LLMError("Gemini request ended without a response.")
+
+    @staticmethod
+    def _error_detail(body: str) -> str:
+        """Prefer Google's own message to the whole JSON response."""
+        try:
+            message = json.loads(body)["error"]["message"]
+        except (KeyError, TypeError, ValueError):
+            return body
+        return str(message) or body
 
     def _make_payload(
         self, messages: Sequence[Message], tools: Sequence[ToolSpec]

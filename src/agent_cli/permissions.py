@@ -156,7 +156,7 @@ class PermissionManager:
             issue = arguments.get("issue")
             if not isinstance(issue, str) or not issue.strip():
                 return "", "Denied: OSSPlan requires issue text."
-            return f"local git branch for: {issue.strip()[:200]}", None
+            return f"create or switch to a local Git branch for: {issue.strip()[:200]}", None
         if tool == "OSSPRPrep":
             return "run this project's CI commands on this computer", None
         if tool == "OSSSummarize":

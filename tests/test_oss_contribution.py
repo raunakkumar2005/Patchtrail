@@ -111,7 +111,7 @@ def test_analyzer_extracts_document_evidence_ci_commands_and_commit_style(
 
     rendered = console.export_text()
     assert "Review AI/LLM contribution policy" in rendered
-    assert "Contribution checklist JSON" in rendered
+    assert "schema_version" not in rendered
     assert "AI-assisted" in rendered
     assert "disclosed." in rendered
 
@@ -194,8 +194,8 @@ def test_rich_oss_slash_command_runs_registered_tool(
 
     assert should_exit is False
     rendered = console.export_text()
-    assert "Contribution summary" in rendered
-    assert "Contribution checklist JSON" in rendered
+    assert "Checks your change must pass" in rendered
+    assert "schema_version" not in rendered
 
 
 def test_plain_oss_slash_command_runs_without_model_request(

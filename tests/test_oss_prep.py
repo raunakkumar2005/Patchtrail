@@ -32,6 +32,8 @@ def test_plan_finds_relevant_files_and_creates_local_branch(
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if command[:2] == ["git", "switch"]:
             return SimpleNamespace(stdout="", stderr="", returncode=0)
+        if command[:2] == ["git", "ls-files"]:
+            raise OSError("not a repository")
         raise AssertionError(f"Unexpected command: {command}")
 
     monkeypatch.setattr("agent_cli.oss.prep.subprocess.run", fake_run)
@@ -50,26 +52,12 @@ def test_plan_finds_relevant_files_and_creates_local_branch(
 def test_plan_limits_candidate_metadata_to_ten_files(
     tmp_path: Path, monkeypatch
 ) -> None:
-    from types import SimpleNamespace
-
-    modules = []
     for index in range(15):
         relative = f"src/module_{index}.py"
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("def decompression_handler(): pass\n", encoding="utf-8")
-        modules.append(
-            SimpleNamespace(
-                path=relative,
-                symbols=[SimpleNamespace(name="decompression_handler")],
-                imports=[],
-            )
-        )
     monkeypatch.setattr(OSSPreparation, "_create_branch", lambda *_args: None)
-    monkeypatch.setattr(
-        "agent_cli.oss.prep.RepositoryMapper.map",
-        lambda _mapper: SimpleNamespace(modules=modules),
-    )
 
     draft = OSSPreparation(tmp_path).plan("decompression handler issue")
 

@@ -33,6 +33,18 @@ Reliability and safety fixes made before release:
 - Cut-off or blocked Gemini replies are reported, dropped connections are retried,
   and parallel tool results are sent together.
 - The per-turn limit is 50 model calls, set with `--max-iterations`.
+- `/oss plan` has a new ranking that matches whole words, allows for file length,
+  uses Git history, and also covers docs, config, and files beyond the map's
+  2,000-file limit. `benchmarks.md` has held-out results and known weak spots.
+- New terminal interface: replies, tool results, and approvals stay in the order they
+  happened, above one status line. Approvals show up to 200 lines of a change.
+- **Enter** now sends and **Ctrl+J** adds a line; before, Enter added a line.
+- `/oss` commands show progress, print readable results instead of JSON, and suggest a
+  next step. `/issues` works, and command completion covers `/oss` subcommands.
+- Fixed finished lines being erased from the screen, and the status bar showing the
+  wrong branch after `/oss plan`.
+- GitHub requests reuse one connection and retry failed connects.
+- Project scans no longer walk through `node_modules` and similar folders.
 
 This entry describes the prepared source state. It does not mean a Git tag,
 package release, or GitHub release has been published.

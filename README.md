@@ -2,70 +2,48 @@
 
 [![Tests](https://github.com/raunakkumar2005/Patchtrail/actions/workflows/tests.yml/badge.svg)](https://github.com/raunakkumar2005/Patchtrail/actions/workflows/tests.yml)
 
-> Learn how coding agents work, and find a thoughtful path into open source.
+> Find an open-source issue you can fix, see which files it touches, and prepare
+> a careful pull request, all from your terminal.
 
-Patchtrail is an educational coding-agent CLI and open-source contribution
-companion built in Python. It demonstrates the agent loop, direct model API
-calls, tool schemas and execution, permissions, context management, saved
-sessions, a scrollback-friendly terminal UI, and local/GitHub repository
-analysis.
+![Patchtrail ranking pytest issues, planning a fix in HTTPX, and answering a question about the code](demo/patchtrail.gif)
 
-The Gemini adapter calls Google's REST API directly with `httpx`; no agent
-framework is used. The code is intended to make the harness visible and
-modifiable, not to be a hardened replacement for a production coding agent.
-Patchtrail is a working project name and has not been through a trademark or
-name-availability review.
+Patchtrail is a coding agent for people making their first open-source
+contributions. It gathers the facts that are usually scattered (project rules, test
+commands, unfamiliar code, whether an issue is already taken) and drafts a plan you
+can review. You make every decision: it never pushes, opens pull requests, or posts
+comments.
 
-## Why Patchtrail exists
+It is also a small, readable example of how coding agents work. It is written in
+Python and calls the Gemini API directly, with no agent framework.
 
-Making a first open-source contribution can be intimidating: project rules,
-test commands, unfamiliar code, and issue status are scattered across files and
-services. Patchtrail gathers verifiable repository facts, helps explain where
-to start, and prepares reviewable plans—while leaving implementation decisions
-and every action that affects GitHub to the contributor.
+## What you can do
+
+| You want to | Run |
+| --- | --- |
+| Find beginner-friendly issues and see which look taken | `/oss issues owner/repo` |
+| Learn a project's contribution rules and required checks | `/oss analyze` |
+| See which files to read first | `/oss map` |
+| Find the files an issue is about, on a new local branch | `/oss plan <issue>` |
+| Run the project's checks and draft a pull request | `/oss pr-prep` |
+| Ask about the code or have it edited, with your approval | just type |
+
+In tests on 48 real issues from six projects, `/oss plan` listed at least one of the
+files changed by the real fix in its top five for 42 of them.
+[See how that was measured](benchmarks.md), including where it does badly.
 
 ## Contents
 
-- [Features](#features)
-- [Why Patchtrail exists](#why-patchtrail-exists)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
-- [Configuration](#configuration)
 - [Using the CLI](#using-the-cli)
+- [Configuration](#configuration)
 - [Permissions and safety](#permissions-and-safety)
 - [Privacy and local data](#privacy-and-local-data)
 - [Architecture](#architecture)
 - [Development and tests](#development-and-tests)
-- [Contributing](CONTRIBUTING.md)
-- [Changelog](CHANGELOG.md)
-- [Demo](#demo)
-- [Launch kit](docs/launch-kit.md)
 - [Limitations](#limitations)
-- [License](#license)
 - [Troubleshooting](#troubleshooting)
-
-## Features
-
-- **Agent loop:** streams model text and function calls, executes tools, returns
-  their results to the model, and stops when the model returns a final answer.
-- **Provider boundary:** an `LLMClient` protocol separates the agent from the
-  Gemini REST adapter.
-- **Built-in tools:** `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`,
-  `WebFetch`, and `get_time`. File outputs are bounded; `Edit` requires exactly
-  one matching string.
-- **Permissions:** project-root path checks, per-tool allow/ask/deny rules,
-  interactive approval for writes and commands, and a small built-in Bash
-  deny-list.
-- **Context management:** provider-reported token usage when available,
-  character-based estimates otherwise, tool-output trimming, and conversation
-  compaction.
-- **Sessions and project notes:** JSONL session save/resume and optional
-  root-level `AGENT.md` instructions.
-- **Terminal UI:** Rich output and prompt_toolkit input on interactive
-  terminals; plain I/O fallback when stdout is not a TTY or `NO_COLOR` is set.
-- **Open-source contribution tools:** deterministic local repository analysis,
-  GitHub issue discovery, optional model summaries, and local plan/PR-prep
-  drafts. These tools do not publish changes to GitHub.
+- [Contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md)
 
 ## Requirements
 
@@ -77,9 +55,8 @@ and every action that affects GitHub to the contributor.
   On Windows, Git for Windows provides Git Bash.
 - Network access for Gemini and GitHub API requests.
 
-The project has no paid agent framework or paid service dependency. Provider
-quotas, model availability, and terms can change; check Google AI Studio for
-the current Gemini API limits and model availability.
+A free Gemini key is enough to try it. Limits and available models change, so check
+Google AI Studio for the current ones.
 
 ## Quick start
 
@@ -139,6 +116,81 @@ The CLI exits with a clear error if `GEMINI_API_KEY` is missing. **There is no
 repository, `AGENT.md`, a permissions file, or a command-line argument.
 When running from a source checkout, `python -m agent_cli.main` is also
 supported. A published package/release is not available yet.
+
+## Using the CLI
+
+Start in the repository you want the agent to work in:
+
+```powershell
+patchtrail --project-root .
+```
+
+### Input and built-in commands
+
+- **Enter** sends your message. **Ctrl+J** or **Alt+Enter** adds a line.
+- **Tab** completes commands, and **Up** and **Down** bring back earlier messages.
+- **Esc** or **Ctrl+C** stops a reply, including a stalled request or a running
+  shell command. It also stops `/oss summarize` and `/oss pr-prep` part-way.
+- **Ctrl+D** or `/exit` exits and shows the command that continues the session.
+- Permission prompts accept `y` (allow once), `a` (allow this exact tool and
+  resource for the current process session), or `n` (deny).
+
+Slash commands:
+
+| Command | Action |
+| --- | --- |
+| `/help` | Show command help. |
+| `/clear` | Clear visible terminal output. |
+| `/expand [id]` | Show the full output of a tool, the latest by default. |
+| `/plan add <task>` | Add an item to the local checklist. |
+| `/plan done <id>` | Mark a checklist item complete. |
+| `/plan list` | Show the local checklist. |
+| `/tree` | Show the project's folders and files. |
+| `/issues` | Show the last list of issues again. |
+| `/theme <name>` | Change colors: `dark`, `light`, `high-contrast`, or `colorblind-safe`. |
+| `/oss ...` | Run an open-source repository workflow (below). |
+
+### Open-source repository commands
+
+| Command | What it does |
+| --- | --- |
+| `/oss analyze` | Find contribution guidance, templates, license/security documents, common CI commands, commit-subject examples, and possible AI/LLM policy wording. Returns evidence and a checklist; it does not ask the model to invent repository facts. |
+| `/oss map` | Index Python, JavaScript, JSX, TypeScript, and TSX symbols/import strings; identify likely entry points; show a suggested reading order. |
+| `/oss history [count]` | Analyze a sample of recent Git history for frequently changed files, approximate directory authorship, commit size, and files changed together. |
+| `/oss issues <owner/repo>` | Find the repository's beginner-friendly labels, then rank the open issues that carry them. Assigned issues are excluded. Linked pull requests and possible claim comments are shown as evidence, not treated as definitive status; issues that were not checked show `unknown`. |
+| `/oss summarize [count]` | Ask permission, then ask Gemini for bounded file, directory, and repository summaries, with a local cache and progress display. The optional count limits files processed. |
+| `/oss plan <issue>` | Ask permission, create a local branch (or return to it), rank the source, test, docs, and config files most related to the issue, and draft a reproduction, approach, and test strategy. Accepts pasted text, `123`, `owner/repo#123`, or an issue URL; a bare number uses the `upstream` or `origin` GitHub remote. It does not implement the issue. |
+| `/oss pr-prep` | Show the exact CI commands and ask permission, run up to 12 of them, then draft commit/PR text from the changed files and results. Commands that may rewrite files or need GitHub Actions values are skipped and listed. It does not push, fork, open a PR, or comment. |
+
+The map skips common generated/vendor directories and is bounded to 2,000 source
+files; `/oss plan` searches up to 20,000 files and is not limited by the map. Its
+ranking is a starting point, not an answer.
+
+GitHub issue search reads up to 300 open issues for each of up to five matching
+labels, and reuses results for ten minutes. Claims are checked for the
+highest-ranked issues only. Comments such as “I'll take this” are weak hints, not
+proof that work is claimed.
+
+`/oss summarize` sends source excerpts to the configured model provider.
+Private-repository confirmation is required when `--private-repo` is used or
+`GITHUB_REPOSITORY_PRIVATE=true` is set. The tool does not automatically detect
+whether a local checkout is private; set one of those options yourself when
+appropriate.
+
+### Sessions and project instructions
+
+Sessions are stored as one JSON message per line under
+`.agent/sessions/<UUID>.jsonl` in the selected project:
+
+```powershell
+patchtrail --project-root . --list-sessions
+patchtrail --project-root . --resume <SESSION_ID>
+```
+
+The root `AGENT.md`, if present, is appended to the system prompt after base
+instructions and environment information. Use `--show-prompt` to inspect the
+assembled prompt. A resumed session uses the prompt snapshot saved with it.
+Do not put secrets in `AGENT.md` or session messages.
 
 ## Configuration
 
@@ -205,77 +257,6 @@ source checkout. The options are:
 | `--show-prompt` | Print the assembled system prompt at startup. |
 | `--theme NAME` | Save and use `dark`, `light`, `high-contrast`, or `colorblind-safe`. |
 | `--private-repo` | Require confirmation before sending repository source to Gemini for summarization. |
-
-## Using the CLI
-
-Start in the repository you want the agent to work in:
-
-```powershell
-patchtrail --project-root .
-```
-
-### Input and built-in commands
-
-- Enter inserts a newline. Press **Esc, then Enter** to submit a multiline prompt.
-- During a model turn or `/oss` command, **Esc** or **Ctrl+C** interrupts it,
-  including a stalled model request or a running shell command.
-- **Ctrl+D**, `/exit`, or `/quit` exits.
-- Permission prompts accept `y` (allow once), `a` (allow this exact tool and
-  resource for the current process session), or `n` (deny).
-
-Slash commands:
-
-| Command | Action |
-| --- | --- |
-| `/help` | Show command help. |
-| `/clear` | Clear visible terminal output. |
-| `/expand <call-id>` | Expand a tool result. |
-| `/plan add <task>` | Add an item to the local checklist. |
-| `/plan done <id>` | Mark a checklist item complete. |
-| `/plan list` | Show the local checklist. |
-| `/tree` | Show a bounded project tree. |
-| `/issues` | Show the ranked-issues widget. |
-| `/theme <name>` | Select and save a terminal theme. |
-| `/oss ...` | Run an open-source repository workflow (below). |
-
-### Open-source repository commands
-
-| Command | What it does |
-| --- | --- |
-| `/oss analyze` | Find contribution guidance, templates, license/security documents, common CI commands, commit-subject examples, and possible AI/LLM policy wording. Returns evidence and a checklist; it does not ask the model to invent repository facts. |
-| `/oss map` | Index Python, JavaScript, JSX, TypeScript, and TSX symbols/import strings; identify likely entry points; show a suggested reading order. |
-| `/oss history [count]` | Analyze a sample of recent Git history for frequently changed files, approximate directory authorship, commit size, and files changed together. |
-| `/oss issues <owner/repo>` | Find the repository's beginner-friendly labels, then rank the open issues that carry them. Assigned issues are excluded. Linked pull requests and possible claim comments are shown as evidence, not treated as definitive status; issues that were not checked show `unknown`. |
-| `/oss summarize [count]` | Ask permission, then ask Gemini for bounded file, directory, and repository summaries, with a local cache and progress display. The optional count limits files processed. |
-| `/oss plan <issue>` | Ask permission, create a local branch (or return to it), find keyword-matching files, and draft a reproduction, approach, and test strategy. Accepts pasted text, `123`, `owner/repo#123`, or an issue URL; a bare number uses the `upstream` or `origin` GitHub remote. It does not implement the issue. |
-| `/oss pr-prep` | Show the exact CI commands and ask permission, run up to 12 of them, then draft commit/PR text from the changed files and results. Commands that may rewrite files or need GitHub Actions values are skipped and listed. It does not push, fork, open a PR, or comment. |
-
-The map skips common generated/vendor directories and is bounded to 2,000 source
-files. GitHub issue search reads up to 300 open issues for each of up to five
-matching labels, and reuses results for ten minutes. Claim evidence is checked for the highest-ranked candidates; comment
-phrases such as “I'll take this” are weak heuristics, not proof that work is
-claimed.
-
-`/oss summarize` sends source excerpts to the configured model provider.
-Private-repository confirmation is required when `--private-repo` is used or
-`GITHUB_REPOSITORY_PRIVATE=true` is set. The tool does not automatically detect
-whether a local checkout is private; set one of those options yourself when
-appropriate.
-
-### Sessions and project instructions
-
-Sessions are stored as one JSON message per line under
-`.agent/sessions/<UUID>.jsonl` in the selected project:
-
-```powershell
-patchtrail --project-root . --list-sessions
-patchtrail --project-root . --resume <SESSION_ID>
-```
-
-The root `AGENT.md`, if present, is appended to the system prompt after base
-instructions and environment information. Use `--show-prompt` to inspect the
-assembled prompt. A resumed session uses the prompt snapshot saved with it.
-Do not put secrets in `AGENT.md` or session messages.
 
 ## Permissions and safety
 
@@ -363,10 +344,10 @@ in the adapter, although only the Gemini adapter is currently included. The
 repository summarization pipeline is separate from the normal agent tool-call
 loop, while sharing the same provider client and usage accounting.
 
-Replay canned UI events without using API quota:
+Preview the terminal UI without an API key:
 
 ```powershell
-python scripts\fake_agent.py
+python scripts/fake_agent.py
 ```
 
 ## Development and tests
@@ -390,15 +371,15 @@ python -m pytest -q tests\test_oss_contribution.py tests\test_oss_repo_history.p
 python -m pytest -q tests\test_oss_summaries.py tests\test_oss_prep.py
 ```
 
-## Demo
+### Demo recordings
 
-The [demo recording guide](docs/demo-script.md) includes a short walkthrough
-for `/oss analyze` and `/oss issues`, plus capture and privacy checks. No
-recording is included yet.
+The recording at the top is a real session, with waiting time shortened. A longer
+[silent walkthrough](demo/patchtrail-demo-silent.mp4) shows an earlier version of
+the interface.
 
 ## Project status
 
-Patchtrail is an early learning project. The [GitHub repository](https://github.com/raunakkumar2005/Patchtrail)
+Patchtrail is an early learning project under a working name. The [GitHub repository](https://github.com/raunakkumar2005/Patchtrail)
 is public; a package and GitHub release have not been published. See [the
 changelog](CHANGELOG.md) for the prepared `0.1.0` scope and [contribution
 guidance](CONTRIBUTING.md) for local development.

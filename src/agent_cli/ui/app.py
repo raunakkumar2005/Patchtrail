@@ -1,4 +1,5 @@
 import asyncio
+import difflib
 import json
 import os
 import shlex
@@ -19,7 +20,6 @@ from prompt_toolkit.layout import Layout, Window
 from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
-from rich.text import Text
 
 from agent_cli.agent import AgentInterrupted, AgentLoopError, CodingAgent
 from agent_cli.events import (
@@ -35,12 +35,20 @@ from agent_cli.llm import LLMError
 from agent_cli.oss.tools import ContributionToolError, run_oss_analyze
 from agent_cli.sessions import SessionInfo, SessionStoreError
 from agent_cli.ui.commands import (
+    COMMAND_ACTIVITY,
+    COMMAND_META,
+    COMMAND_NAMES,
     HELP_MARKDOWN,
+    STOPPABLE_COMMANDS,
     CommandUsageError,
     parse_oss_command,
 )
 from agent_cli.ui.input import PlainInput, PromptInput
-from agent_cli.ui.renderer import PlainEventRenderer, RichEventRenderer
+from agent_cli.ui.renderer import (
+    PlainEventRenderer,
+    RichEventRenderer,
+    context_percent,
+)
 from agent_cli.ui.theme import THEMES, ThemePalette, UIConfigStore
 
 
@@ -49,9 +57,10 @@ def _show_oss_analysis(
     renderer: PlainEventRenderer | RichEventRenderer,
 ) -> None:
     try:
-        checklist = run_oss_analyze(agent.tools)
+        with renderer.working(COMMAND_ACTIVITY["OSSAnalyze"]):
+            checklist = run_oss_analyze(agent.tools)
     except ContributionToolError as exc:
-        renderer.handle(Error(f"OSS analysis failed: {exc}"))
+        renderer.handle(Error(f"/oss analyze failed: {exc}"))
         return
     renderer.show_contribution_checklist(checklist)
 
@@ -65,14 +74,20 @@ def _run_oss_tool(
     if name == "OSSAnalyze":
         _show_oss_analysis(agent, renderer)
         return True
-    execution = agent.tools.execute_with_status(name, arguments or {})
+    command = COMMAND_NAMES[name]
+    with renderer.working(COMMAND_ACTIVITY[name], can_stop=name in STOPPABLE_COMMANDS):
+        execution = agent.tools.execute_with_status(name, arguments or {})
+    if execution.result.startswith("Denied by user"):
+        renderer.handle(Error(f"{command} was interrupted: you did not allow it."))
+        return False
     if execution.outcome != "success":
-        renderer.handle(Error(f"{name} failed: {execution.result}"))
+        reason = execution.result.removeprefix(f"Error running {name}: ")
+        renderer.handle(Error(f"{command} failed: {reason.removeprefix('Error: ')}"))
         return False
     try:
         payload = json.loads(execution.complete)
     except json.JSONDecodeError as exc:
-        renderer.handle(Error(f"{name} returned invalid JSON: {exc}"))
+        renderer.handle(Error(f"{command} returned invalid JSON: {exc}"))
         return False
     if name == "OSSMap":
         renderer.show_repo_map(payload)
@@ -179,20 +194,16 @@ class RichTerminalUI(EventSink):
         self.config_store = config_store
         self.console = Console(
             force_terminal=True,
-            soft_wrap=True,
             highlight=False,
         )
         self.unicode = self._supports_unicode(self.console.encoding)
         self.renderer = RichEventRenderer(
-            self.console, palette, unicode=self.unicode
+            self.console,
+            palette,
+            unicode=self.unicode,
+            project_root=self.project_root,
         )
-        startup_spinner = "dots" if self.unicode else "line"
-        startup_ellipsis = "…" if self.unicode else "..."
-        with self.console.status(
-            f"Preparing terminal context{startup_ellipsis}",
-            spinner=startup_spinner,
-        ):
-            self.branch = self._read_git_branch(self.project_root)
+        self.branch = self._read_git_branch(self.project_root)
         self._usage: UsageUpdate | None = None
         self._agent: CodingAgent | None = None
         self._cancel = threading.Event()
@@ -222,11 +233,17 @@ class RichTerminalUI(EventSink):
         try:
             return future.result()
         finally:
+            self.renderer.permission_answered()
             with self._permission_lock:
                 self._pending_permission = None
 
     def is_cancelled(self) -> bool:
         return self._cancel.is_set()
+
+    def show_progress(self, done: int, total: int) -> None:
+        self.renderer.set_activity(
+            f"Summarizing files {done}/{total}" if done < total else "Combining summaries"
+        )
 
     def confirm_external_send(self) -> bool:
         decision = self.request_permission(
@@ -275,8 +292,16 @@ class RichTerminalUI(EventSink):
 
     def run(self, agent: CodingAgent, session_id: str) -> None:
         self._agent = agent
-        self.renderer.show_welcome(session_id, self.model)
+        self.renderer.show_welcome(
+            session_id,
+            self.model,
+            branch=self.branch,
+            resumed=self._conversation_length(agent),
+        )
         while not self._exit_requested.is_set():
+            # A command or an approved tool may have switched branches.
+            self.branch = self._read_git_branch(self.project_root)
+            self.console.print()
             try:
                 user_text = self.user_input.read_user_message()
             except KeyboardInterrupt:
@@ -305,7 +330,19 @@ class RichTerminalUI(EventSink):
             except RuntimeError as exc:
                 self.emit(Error(f"Terminal input watcher failed: {exc}", recoverable=False))
                 break
-        self.renderer.show_goodbye()
+        self.renderer.show_goodbye(
+            self._resume_command(session_id) if self._conversation_length(agent) else ""
+        )
+
+    @staticmethod
+    def _conversation_length(agent: CodingAgent) -> int:
+        return sum(message.role != "system" for message in agent.messages)
+
+    def _resume_command(self, session_id: str) -> str:
+        command = f"patchtrail --resume {session_id}"
+        if self.project_root != Path.cwd().resolve():
+            command += f' --project-root "{self.project_root}"'
+        return command
 
     def _run_command(self, command_text: str) -> bool:
         if command_text.split(maxsplit=1)[0].casefold() == "/oss":
@@ -319,6 +356,7 @@ class RichTerminalUI(EventSink):
         if not parts:
             return False
         command, *args = parts
+        command = command.casefold()
         if command in {"/exit", "/quit"}:
             return True
         if command == "/help":
@@ -326,9 +364,13 @@ class RichTerminalUI(EventSink):
         elif command == "/clear":
             self.renderer.clear()
         elif command == "/expand":
-            if not args or not self.renderer.expand_tool(args[0]):
-                self.console.print(
-                    "[agent.warning]Use /expand <known-call-id>.[/agent.warning]"
+            if not self.renderer.expand_tool(*args[:1]):
+                ids = ", ".join(self.renderer.tool_ids())
+                self.renderer.show_message(
+                    f"No such tool output. Try one of: {ids}"
+                    if ids
+                    else "There is no tool output to expand yet.",
+                    "agent.warning",
                 )
         elif command == "/plan":
             self._plan_command(args)
@@ -339,9 +381,9 @@ class RichTerminalUI(EventSink):
         elif command == "/theme":
             self._theme_command(args)
         else:
-            self.console.print(
-                f"[agent.error]Unknown command {command!r}; use /help.[/agent.error]"
-            )
+            close = difflib.get_close_matches(command.casefold(), COMMAND_META, n=1)
+            hint = f"Did you mean {close[0]}?" if close else "Type /help to see them all."
+            self.renderer.show_message(f"There is no {command} command. {hint}", "agent.error")
         return False
 
     def _oss_command(self, command_text: str) -> None:
@@ -353,7 +395,7 @@ class RichTerminalUI(EventSink):
         try:
             name, arguments = parse_oss_command(command_text)
         except CommandUsageError as exc:
-            self.console.print(Text(str(exc), style="agent.warning"))
+            self.renderer.show_message(str(exc), "agent.warning")
             return
         self._cancel.clear()
         try:
@@ -399,7 +441,10 @@ class RichTerminalUI(EventSink):
     def _theme_command(self, args: list[str]) -> None:
         if len(args) != 1:
             names = ", ".join(THEMES)
-            self.console.print(f"[agent.info]Themes: {names}[/agent.info]")
+            self.renderer.show_message(
+                f"Current theme: {self.palette.name}. Use /theme with one of: {names}",
+                "agent.info",
+            )
             return
         try:
             palette = self.config_store.save_theme(args[0])
@@ -410,43 +455,35 @@ class RichTerminalUI(EventSink):
         self.renderer.set_theme(palette)
         self.user_input.set_style(palette.prompt_style())
         self.console.print(
-            f"[agent.success]Saved theme: {palette.name}[/agent.success]"
+            f"[agent.success]Theme changed to {palette.name}.[/agent.success]"
         )
 
     def _toolbar(self):
         from prompt_toolkit.formatted_text import FormattedText
 
+        separator = " · " if self.unicode else " | "
+        directory = self.project_root.name or str(self.project_root)
+        branch = self.branch or "no Git branch"
+        if len(branch) > 40:
+            branch = branch[:37] + "..."
+        parts = [directory, branch, self.model]
+        if self.permission_mode:
+            parts.append(self.permission_mode)
+        fragments = [("class:bottom-toolbar", " " + separator.join(parts))]
         usage = self._usage
-        if usage is None:
-            context_text = "context —"
-            context_style = "class:bottom-toolbar"
-        else:
-            ratio = min(1.0, usage.context_tokens / max(1, usage.context_limit))
+        if usage is not None:
+            ratio = usage.context_tokens / max(1, usage.context_limit)
             style = (
                 "class:bottom-toolbar.context-critical"
                 if ratio >= 0.9
                 else "class:bottom-toolbar.context-warning"
                 if ratio >= 0.75
-                else "class:bottom-toolbar.context-good"
+                else "class:bottom-toolbar"
             )
-            width = 8
-            filled = round(ratio * width)
-            full = "█" if self.unicode else "#"
-            empty = "░" if self.unicode else "-"
-            context_text = (
-                f"context {full * filled}{empty * (width - filled)} "
-                f"{usage.context_tokens:,}/{usage.context_limit:,}"
+            fragments.append(
+                (style, f"{separator}{context_percent(usage)} of context used")
             )
-            context_style = style
-        branch = self.branch or "no-git"
-        directory = self.project_root.name or str(self.project_root)
-        return FormattedText(
-            [
-                ("class:bottom-toolbar", f" {self.model} | {directory} | {branch} | {self.permission_mode} | "),
-                (context_style, context_text),
-                ("class:bottom-toolbar", " | Esc interrupts while running"),
-            ]
-        )
+        return FormattedText(fragments)
 
     @staticmethod
     def _default_history_path() -> Path:
@@ -457,7 +494,7 @@ class RichTerminalUI(EventSink):
         if not encoding:
             return False
         try:
-            "✓…█░⠋".encode(encoding)
+            "✓✗…·⠋".encode(encoding)
         except (LookupError, UnicodeEncodeError):
             return False
         return True
@@ -551,14 +588,17 @@ class _InterruptKeyWatcher:
                     self.ui.request_exit()
 
                 @bindings.add("y", filter=permission_active)
+                @bindings.add("Y", filter=permission_active)
                 def allow_once(event) -> None:
                     self.ui.resolve_permission("allow_once")
 
                 @bindings.add("a", filter=permission_active)
+                @bindings.add("A", filter=permission_active)
                 def allow_session(event) -> None:
                     self.ui.resolve_permission("allow_session")
 
                 @bindings.add("n", filter=permission_active)
+                @bindings.add("N", filter=permission_active)
                 def deny(event) -> None:
                     self.ui.resolve_permission("deny")
 

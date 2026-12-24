@@ -6,15 +6,18 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from agent_cli.oss.parsers import ParsedSymbol, parse_symbols
-from agent_cli.workspace import ensure_agent_directory
+from agent_cli.workspace import ensure_agent_directory, project_files
 
 
 EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx"}
-IGNORED = {".git", ".agent", ".venv", "node_modules", "dist", "build", "vendor"}
 SOURCE_FILE_LIMIT = 2_000
 
 
 RepoSymbol = ParsedSymbol
+
+SIDE_FOLDERS = {
+    "benchmarks", "demo", "docs", "example", "examples", "scripts", "test", "tests",
+}
 
 
 @dataclass(frozen=True)
@@ -94,18 +97,11 @@ class RepositoryMapper:
         return result
 
     def _source_files(self) -> list[Path]:
-        found: list[Path] = []
-        for path in self.project_root.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
-            if path.suffix.lower() not in EXTENSIONS:
-                continue
-            if any(part in IGNORED for part in path.relative_to(self.project_root).parts):
-                continue
-            found.append(path)
-        found.sort(
-            key=lambda path: path.relative_to(self.project_root).as_posix()
-        )
+        found = [
+            self.project_root / name
+            for name in project_files(self.project_root)
+            if Path(name).suffix.lower() in EXTENSIONS
+        ]
         self.files_not_indexed = max(0, len(found) - SOURCE_FILE_LIMIT)
         return found[:SOURCE_FILE_LIMIT]
 
@@ -149,6 +145,14 @@ class RepositoryMapper:
         )
 
     def _reading_order(self, modules: list[RepoModule]) -> list[str]:
+        # Examples and tests are full of small scripts that look like entry points.
+        side = [item for item in modules if SIDE_FOLDERS & set(item.path.split("/")[:-1])]
+        side_paths = {item.path for item in side}
+        main = [item for item in modules if item.path not in side_paths]
+        return (self._entries_first(main) + self._entries_first(side))[:50]
+
+    @staticmethod
+    def _entries_first(modules: list[RepoModule]) -> list[str]:
         entries = [item.path for item in modules if item.entry_point]
         if not entries:
             root = [
@@ -158,7 +162,7 @@ class RepositoryMapper:
             ]
             entries = root[:3]
         remaining = [item.path for item in modules if item.path not in entries]
-        return (entries + sorted(remaining))[:50]
+        return entries + sorted(remaining)
 
     def _read_cache(self) -> dict[str, object]:
         try:

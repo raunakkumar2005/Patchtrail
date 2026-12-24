@@ -337,7 +337,7 @@ class FakeGitHub:
         self.status = 200
         self.remaining = 50
         self.calls: list[str] = []
-        monkeypatch.setattr(issues.httpx, "get", self.get)
+        monkeypatch.setattr(issues.httpx.Client, "get", lambda _client, url, **options: self.get(url, **options))
 
     @staticmethod
     def issue(number: int, label: str) -> dict:

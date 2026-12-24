@@ -97,7 +97,13 @@ class IssueFinder:
     ) -> None:
         self.project_root = project_root.resolve()
         self.token = token if token is not None else os.getenv("GITHUB_TOKEN")
-        self.timeout = timeout
+        # One reused connection, with retried connects: a search makes many small
+        # requests, and one dropped connection should not end it.
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(timeout, connect=5.0),
+            transport=httpx.HTTPTransport(retries=3),
+            follow_redirects=True,
+        )
         self.cache_path = self.project_root / ".agent" / "github-issues.json"
         self._remaining: int | None = None
         self._reset: str | None = None
@@ -179,12 +185,8 @@ class IssueFinder:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         try:
-            response = httpx.get(
-                f"{API_ROOT}{path}",
-                params=params,
-                headers=headers,
-                timeout=self.timeout,
-                follow_redirects=True,
+            response = self._client.get(
+                f"{API_ROOT}{path}", params=params, headers=headers
             )
         except httpx.HTTPError as exc:
             detail = str(exc) or type(exc).__name__

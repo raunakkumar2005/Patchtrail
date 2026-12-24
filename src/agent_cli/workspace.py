@@ -1,6 +1,15 @@
 """Helpers for project files and the tool's private `.agent` directory."""
 
+import os
+import subprocess
 from pathlib import Path
+
+IGNORED_DIRECTORIES = frozenset(
+    {
+        ".agent", ".git", ".hg", ".svn", ".tox", ".venv", "__pycache__", "build",
+        "dist", "node_modules", "vendor", "venv",
+    }
+)
 
 
 def ensure_agent_directory(project_root: Path) -> Path:
@@ -50,3 +59,30 @@ def replace_exact(original: str, old: str, new: str) -> tuple[str, int]:
     if uses_crlf(original):
         new = to_crlf(new)
     return original.replace(old, new, 1), 1
+
+
+def project_files(project_root: Path) -> list[str]:
+    """List project files as sorted forward-slash paths.
+
+    Uses Git so ignored files are left out and dependency folders are never
+    walked; falls back to a pruned walk outside a repository.
+    """
+    try:
+        output = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=project_root, check=True, capture_output=True, timeout=60,
+        ).stdout
+        names = {os.fsdecode(name) for name in output.split(b"\0") if name}
+    except (OSError, subprocess.SubprocessError):
+        names = set()
+        for current, directories, files in os.walk(project_root):
+            directories[:] = [d for d in directories if d not in IGNORED_DIRECTORIES]
+            folder = Path(current).relative_to(project_root)
+            names.update((folder / name).as_posix() for name in files)
+    return sorted(
+        name
+        for name in names
+        if not IGNORED_DIRECTORIES.intersection(name.split("/")[:-1])
+        and not (project_root / name).is_symlink()
+        and (project_root / name).is_file()
+    )

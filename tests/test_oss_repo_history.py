@@ -14,9 +14,7 @@ from agent_cli.permissions import PermissionManager
 from agent_cli.tools import ToolRegistry
 
 
-def test_repo_map_extracts_python_symbols_imports_and_cache(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_repo_map_extracts_python_symbols_imports_and_cache(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "main.py").write_text(
         "import os\nfrom pkg import helper\n\n"
@@ -29,12 +27,6 @@ def test_repo_map_extracts_python_symbols_imports_and_cache(
         "export async function runWork() {}\n"
         "export class Worker {}\n",
         encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        "agent_cli.oss.repo_map.subprocess.run",
-        lambda command, **kwargs: SimpleNamespace(
-            stdout="a" * 40,
-        ),
     )
 
     repo_map = RepositoryMapper(tmp_path).map()
@@ -158,7 +150,10 @@ def test_issue_finder_filters_scores_and_displays_rate_headers(
             request=httpx.Request("GET", url),
         )
 
-    monkeypatch.setattr("agent_cli.oss.issues.httpx.get", fake_get)
+    monkeypatch.setattr(
+        "agent_cli.oss.issues.httpx.Client.get",
+        lambda _client, url, **options: fake_get(url, **options),
+    )
     result = IssueFinder(tmp_path).search("acme", "widget")
 
     assert [issue.number for issue in result.issues] == [12]
@@ -195,17 +190,7 @@ def test_cross_referenced_public_github_timeline_fixture_is_parsed() -> None:
     assert weak_comments[0].snippet
 
 
-def test_repo_history_issue_tools_are_registered_read_only(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setattr(
-        "agent_cli.oss.repo_map.subprocess.run",
-        lambda command, **kwargs: SimpleNamespace(stdout=""),
-    )
-    monkeypatch.setattr(
-        "agent_cli.oss.history.subprocess.run",
-        lambda command, **kwargs: SimpleNamespace(stdout=""),
-    )
+def test_repo_history_issue_tools_are_registered_read_only(tmp_path: Path) -> None:
     registry = ToolRegistry(
         tmp_path,
         permission_manager=PermissionManager(tmp_path),
@@ -218,9 +203,7 @@ def test_repo_history_issue_tools_are_registered_read_only(
     assert registry.execute_with_status("OSSHistory", {}).outcome == "success"
 
 
-def test_repo_map_tool_keeps_large_repository_response_bounded(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_repo_map_tool_keeps_large_repository_response_bounded(tmp_path: Path) -> None:
     source = tmp_path / "src"
     source.mkdir()
     for index in range(60):
@@ -228,10 +211,6 @@ def test_repo_map_tool_keeps_large_repository_response_bounded(
             f"def handler_{index}():\n    return {index}\n",
             encoding="utf-8",
         )
-    monkeypatch.setattr(
-        "agent_cli.oss.repo_map.subprocess.run",
-        lambda command, **kwargs: SimpleNamespace(stdout="a" * 40),
-    )
     registry = ToolRegistry(tmp_path)
     register_repo_tools(registry, project_root=tmp_path)
 

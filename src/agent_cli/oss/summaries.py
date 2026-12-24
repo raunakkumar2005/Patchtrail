@@ -82,6 +82,7 @@ class SummaryPipeline:
         interval_seconds: float = 1.0,
         max_files: int = 500,
         is_cancelled: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         self.llm = llm
         self.project_root = project_root.resolve()
@@ -91,6 +92,7 @@ class SummaryPipeline:
         self.confirm_external_send = confirm_external_send
         self.usage_callback = usage_callback
         self.is_cancelled = is_cancelled or (lambda: False)
+        self.on_progress = on_progress
         self.interval_seconds = max(0.0, interval_seconds)
         self.max_files = max(1, max_files)
         self.db_path = self.project_root / ".agent" / "summaries.sqlite3"
@@ -147,7 +149,9 @@ class SummaryPipeline:
                 total=len(selected),
             )
             previous_request = 0.0
-            for module in selected:
+            for index, module in enumerate(selected):
+                if self.on_progress is not None:
+                    self.on_progress(index, len(selected))
                 if self.is_cancelled():
                     raise LLMCancelled("Summarization cancelled.")
                 elapsed = time.monotonic() - previous_request
@@ -159,6 +163,8 @@ class SummaryPipeline:
                 previous_request = time.monotonic()
                 progress.advance(task)
 
+        if self.on_progress is not None:
+            self.on_progress(len(selected), len(selected))
         directory_summaries = self._summarize_directories(file_summaries)
         repository_summary = self._summarize_repository(
             file_summaries,

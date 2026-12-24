@@ -1,4 +1,3 @@
-import math
 import os
 import re
 import shutil
@@ -11,7 +10,7 @@ from pathlib import Path
 from agent_cli.oss.contribution import CICommand, ContributionAnalyzer
 from agent_cli.oss.github import github_repository, parse_issue_reference
 from agent_cli.oss.issues import IssueFinder
-from agent_cli.oss.repo_map import RepositoryMapper
+from agent_cli.oss.retrieval import file_kind, rank_files
 from agent_cli.process import run_process
 
 
@@ -118,185 +117,45 @@ class OSSPreparation:
         if switched is not None:
             raise RuntimeError(switched)
 
-        mapper = RepositoryMapper(self.project_root)
-        repo_map = mapper.map()
-        keywords = self._keywords(issue)
-        relevant: list[RelevantFile] = []
-        matched_keywords: dict[str, set[str]] = {}
-        document_frequency: Counter[str] = Counter()
-        for module in repo_map.modules:
-            path = self.project_root / module.path
-            matches: list[str] = []
-            if not self.can_read(path):
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-            lower = text.casefold()
-            symbol_text = " ".join(symbol.name for symbol in module.symbols)
-            searchable = f"{module.path} {symbol_text} {lower}".casefold()
-            found_keywords = [word for word in keywords if word in searchable]
-            matched_keywords[module.path] = set(found_keywords)
-            document_frequency.update(found_keywords)
-            for keyword in found_keywords:
-                line = next(
-                    (
-                        line.strip()[:160]
-                        for line in text.splitlines()
-                        if keyword in line.casefold()
-                    ),
-                    "",
-                )
-                if line and line not in matches:
-                    matches.append(line)
-            symbol_text = " ".join(symbol.name for symbol in module.symbols)
-            score = 0.0
-            for keyword in found_keywords:
-                idf = math.log((len(repo_map.modules) + 1) / (document_frequency[keyword] + 1)) + 1.0
-                score += idf * (
-                    2.0 if keyword in module.path.casefold()
-                    else 1.7 if keyword in symbol_text.casefold()
-                    else 1.0
-                )
-            if found_keywords:
-                relevant.append(RelevantFile(module.path, "Issue terms weighted by repository rarity", matches[:3],
-                    score,
-                    ("Symbols: " + ", ".join(s.name for s in module.symbols[:8]))
-                    if module.symbols else "Source file"))
-
-        modules_by_path = {module.path: module for module in repo_map.modules}
-        reranked: list[RelevantFile] = []
-        for item in relevant:
-            module = modules_by_path[item.path]
-            score = 0.0
-            for keyword in matched_keywords.get(item.path, set()):
-                idf = math.log(
-                    (len(repo_map.modules) + 1)
-                    / (document_frequency[keyword] + 1)
-                ) + 1.0
-                score += idf * (
-                    2.0 if keyword in item.path.casefold()
-                    else 1.7 if keyword in " ".join(
-                        symbol.name for symbol in module.symbols
-                    ).casefold()
-                    else 1.0
-                )
-            reranked.append(
-                RelevantFile(item.path, item.reason, item.matches, score, item.summary)
+        ranked = rank_files(
+            self.project_root, issue, can_read=self.can_read, limit=MAX_PLAN_CANDIDATES
+        )
+        relevant = [
+            RelevantFile(
+                path=item.path,
+                reason=item.reason,
+                matches=item.matches,
+                score=item.score,
+                summary=f"{item.kind.capitalize()} file"
+                + (f"; defines {', '.join(item.definitions)}" if item.definitions else ""),
             )
-        relevant = reranked
-
-        def normalized_stem(path: str) -> str:
-            stem = Path(path).stem.casefold()
-            for prefix in ("test_", "test-", "test"):
-                if stem.startswith(prefix):
-                    stem = stem[len(prefix):]
-                    break
-            return stem
-
-        def is_test_path(path: str) -> bool:
-            normalized = path.replace("\\", "/").casefold()
-            name = Path(normalized).name
-            return "/tests/" in f"/{normalized}/" or name.startswith("test_") or name.startswith("test-")
-
-        direct_evidence_paths = {item.path for item in relevant}
-        direct_source_paths = {
-            item.path for item in relevant if not is_test_path(item.path)
-        }
-
-        # Tests are indexed separately because the source map intentionally omits them.
-        tests: dict[str, str] = {}
-        for path in self.project_root.rglob("*"):
-            if not path.is_file() or path.is_symlink() or any(
-                part in {".git", ".agent", ".venv", "node_modules", "vendor", "dist", "build"}
-                for part in path.relative_to(self.project_root).parts
-            ):
-                continue
-            rel = path.relative_to(self.project_root).as_posix()
-            if not is_test_path(rel) or not self.can_read(path):
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                continue
-            tests[rel] = text
-            test_stem = normalized_stem(rel)
-            generic_stems = {"", "__init__", "conftest", "main", "test", "tests"}
-            linked = [
-                source for source in direct_source_paths
-                if normalized_stem(source) not in generic_stems
-                and normalized_stem(source) == test_stem
-            ]
-            linked += [
-                source for source in direct_source_paths
-                if Path(source).stem.casefold() not in generic_stems
-                and ("/" + source.replace("\\", "/") in text
-                     or source.replace("/", ".").replace(".py", "") in text)
-            ]
-            linked = list(dict.fromkeys(linked))
-            issue_hits = sum(1 for word in keywords if word in text.casefold())
-            if linked or issue_hits:
-                relevant.append(RelevantFile(rel, "Likely regression test for " + ", ".join(dict.fromkeys(linked[:3])) if linked else "Issue terms appear in test", [],
-                    4.0 * len(set(linked)) + 1.25 * issue_hits, "Test file; inspect before implementation."))
-
-        # Add co-change and import-neighbor evidence from Git history and the repo map.
-        try:
-            raw = subprocess.run(["git", "log", "-n200", "--format=COMMIT", "--name-only"], cwd=self.project_root,
-                check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout
-        except (OSError, subprocess.SubprocessError):
-            raw = ""
-        groups: list[list[str]] = []
-        for block in raw.split("COMMIT"):
-            paths = [line.strip() for line in block.splitlines() if line.strip()]
-            if paths: groups.append(paths)
-        direct = direct_evidence_paths
-        coupled: Counter[str] = Counter()
-        for group in groups:
-            if direct.intersection(group): coupled.update(set(group) - direct)
-        module_paths = {item.path for item in repo_map.modules}
-        for item in repo_map.modules:
-            neighbors = [other for other in module_paths if other != item.path and
-                         any(Path(other).stem.casefold() in imp.casefold() for imp in item.imports)]
-            if set(neighbors) & direct and item.path not in direct:
-                relevant.append(RelevantFile(item.path, "Import neighbor of a direct match", [], 2.0, "Imported by a directly relevant module."))
-        present = {item.path for item in relevant}
-        for path, count in coupled.most_common(30):
-            if path in present or not (self.project_root / path).is_file(): continue
-            relevant.append(RelevantFile(path, "Often changes with directly relevant files", [], min(5.0, 2.0 * count), "Co-change history candidate."))
-        # Recent changes are a small tie-break signal.
-        try:
-            recent = subprocess.run(["git", "log", "-n30", "--format=", "--name-only"], cwd=self.project_root,
-                check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10).stdout.splitlines()
-        except (OSError, subprocess.SubprocessError): recent = []
-        recent_counts = Counter(line.strip() for line in recent if line.strip())
-        relevant = [RelevantFile(x.path, x.reason, x.matches, x.score + min(0.5, recent_counts[x.path] / 20), x.summary) for x in relevant]
-        unique: dict[str, RelevantFile] = {}
-        for item in relevant:
-            if item.path not in unique or item.score > unique[item.path].score:
-                unique[item.path] = item
-        relevant = list(unique.values())
-        relevant.sort(key=lambda item: (-item.score, item.path))
-        relevant = relevant[:MAX_PLAN_CANDIDATES]
+            for item in ranked
+        ]
+        likely_tests = [item.path for item in ranked if item.kind == "test"]
 
         requested_contents: dict[str, str] = {}
         remaining_chars = 16000  # approx. 4k tokens, fixed per retrieval step
         requested_order = sorted(
             dict.fromkeys(requested_files or []),
-            key=lambda value: (0 if is_test_path(value) else 1, value),
+            key=lambda value: (file_kind(value) != "test", value),
         )
         for requested in requested_order:
             path = Path(requested)
-            if path.is_absolute() or ".." in path.parts: continue
+            if path.is_absolute() or ".." in path.parts:
+                continue
             full = (self.project_root / path).resolve()
-            if self.project_root not in full.parents or not full.is_file(): continue
+            if self.project_root not in full.parents or not full.is_file():
+                continue
             if not self.can_read(full):
                 requested_contents[path.as_posix()] = "[withheld by a permission rule]"
                 continue
-            try: content = full.read_text(encoding="utf-8")
-            except (OSError, UnicodeError): continue
+            try:
+                content = full.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                continue
             take = min(len(content), remaining_chars)
-            if take <= 0: break
+            if take <= 0:
+                break
             requested_contents[path.as_posix()] = content[:take]
             remaining_chars -= take
 
@@ -330,9 +189,9 @@ class OSSPreparation:
             test_strategy=test_strategy,
             checklist=checklist,
             test_first_summary=(
-                "Likely tests: " + ", ".join([item.path for item in relevant if item.path in tests][:5]) +
-                ". Read these first to establish intended behavior."
-                if any(item.path in tests for item in relevant)
+                f"Likely tests: {', '.join(likely_tests[:5])}. "
+                "Read these first to establish intended behavior."
+                if likely_tests
                 else "No likely tests found; inspect candidate files and confirm expected behavior."
             ),
             requested_contents=requested_contents,
@@ -562,28 +421,6 @@ class OSSPreparation:
             slug = slug[:49].rpartition("-")[0] or slug[:48]
         prefix = f"issue-{number.group(1)}" if number else "oss"
         return f"{prefix}-{slug}" if slug else prefix
-
-    @staticmethod
-    def _keywords(issue: str) -> list[str]:
-        words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", issue)
-        ignored = {
-            "this",
-            "that",
-            "with",
-            "from",
-            "when",
-            "where",
-            "which",
-            "issue",
-            "problem",
-            "please",
-        }
-        unique: list[str] = []
-        for word in words:
-            lower = word.casefold()
-            if lower not in ignored and lower not in unique:
-                unique.append(lower)
-        return unique[:12]
 
     def _run_command(self, command: str) -> tuple[int, str]:
         bash = self._find_bash()
