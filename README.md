@@ -65,7 +65,7 @@ Install it with [pipx](https://pipx.pypa.io/stable/installation/), which keeps i
 separate from your other Python packages:
 
 ```shell
-pipx install git+https://github.com/raunakkumar2005/Patchtrail.git
+pipx install patchtrail
 ```
 
 Then open a terminal in any project you want to contribute to:
@@ -375,10 +375,10 @@ the interface.
 
 ## Project status
 
-Patchtrail is an early learning project under a working name. The [GitHub repository](https://github.com/raunakkumar2005/Patchtrail)
-is public; a package and GitHub release have not been published. See [the
-changelog](https://github.com/raunakkumar2005/Patchtrail/blob/main/CHANGELOG.md) for the prepared `0.1.0` scope and [contribution
-guidance](https://github.com/raunakkumar2005/Patchtrail/blob/main/CONTRIBUTING.md) for local development.
+Patchtrail is an early learning project under a working name. Version 0.1.0 is on
+[PyPI](https://pypi.org/project/patchtrail/). See the
+[changelog](https://github.com/raunakkumar2005/Patchtrail/blob/main/CHANGELOG.md) for
+what it includes.
 
 ## Limitations
 

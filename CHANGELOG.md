@@ -3,9 +3,9 @@
 Notable changes to Patchtrail are recorded here. This project is in an early
 learning release; APIs and behavior may change between versions.
 
-## 0.1.0 - Unreleased
+## 0.1.0 - 2026-12-24
 
-Prepared launch scope:
+First release:
 
 - Direct Gemini REST streaming behind a provider-neutral client interface.
 - Tool registry, approval prompts, context tracking, compaction, and JSONL
@@ -49,6 +49,3 @@ Reliability and safety fixes made before release:
 - `/feedback` opens a short GitHub form, and `--version` shows the version.
 - The package is now named `patchtrail` and installs with one `pipx` command.
 - Project scans no longer walk through `node_modules` and similar folders.
-
-This entry describes the prepared source state. It does not mean a Git tag,
-package release, or GitHub release has been published.
