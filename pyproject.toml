@@ -3,9 +3,11 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "patchtrail-cli"
+name = "patchtrail"
 version = "0.1.0"
-description = "An educational coding-agent CLI and open-source contribution companion"
+description = "Find an open-source issue you can fix, see which files it touches, and prepare a careful pull request from your terminal"
+readme = "README.md"
+keywords = ["open-source", "cli", "coding-agent", "github", "gemini", "contributing"]
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -29,6 +31,11 @@ dependencies = [
     "tree-sitter-javascript==0.25.0",
     "tree-sitter-typescript==0.23.2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/raunakkumar2005/Patchtrail"
+Issues = "https://github.com/raunakkumar2005/Patchtrail/issues"
+Changelog = "https://github.com/raunakkumar2005/Patchtrail/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]

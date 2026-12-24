@@ -5,7 +5,7 @@
 > Find an open-source issue you can fix, see which files it touches, and prepare
 > a careful pull request, all from your terminal.
 
-![Patchtrail ranking pytest issues, planning a fix in HTTPX, and answering a question about the code](demo/patchtrail.gif)
+![Patchtrail ranking pytest issues, planning a fix in HTTPX, and answering a question about the code](https://raw.githubusercontent.com/raunakkumar2005/Patchtrail/main/demo/patchtrail.gif)
 
 Patchtrail is a coding agent for people making their first open-source
 contributions. It gathers the facts that are usually scattered (project rules, test
@@ -29,7 +29,7 @@ Python and calls the Gemini API directly, with no agent framework.
 
 In tests on 48 real issues from six projects, `/oss plan` listed at least one of the
 files changed by the real fix in its top five for 42 of them.
-[See how that was measured](benchmarks.md), including where it does badly.
+[See how that was measured](https://github.com/raunakkumar2005/Patchtrail/blob/main/benchmarks.md), including where it does badly.
 
 ## Contents
 
@@ -43,79 +43,68 @@ files changed by the real fix in its top five for 42 of them.
 - [Development and tests](#development-and-tests)
 - [Limitations](#limitations)
 - [Troubleshooting](#troubleshooting)
-- [Contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md)
+- [Contributing](https://github.com/raunakkumar2005/Patchtrail/blob/main/CONTRIBUTING.md) and [changelog](https://github.com/raunakkumar2005/Patchtrail/blob/main/CHANGELOG.md)
 
 ## Requirements
 
 - Python 3.11 or newer.
-- A Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey)
-  to run model-backed chat and summarization.
+- Optional: a free Gemini API key from
+  [Google AI Studio](https://aistudio.google.com/app/apikey), to ask questions about
+  the code and use `/oss summarize`. Everything else works without one.
 - Git for repository mapping, history, and local branch operations.
 - Bash on `PATH` to use the agent's `Bash` tool or run commands in PR prep.
   On Windows, Git for Windows provides Git Bash.
 - Network access for Gemini and GitHub API requests.
 
-A free Gemini key is enough to try it. Limits and available models change, so check
-Google AI Studio for the current ones.
+Gemini's free limits and available models change, so check Google AI Studio for the
+current ones.
 
 ## Quick start
 
-Clone the public repository:
+Install it with [pipx](https://pipx.pypa.io/stable/installation/), which keeps it
+separate from your other Python packages:
 
 ```shell
-git clone https://github.com/raunakkumar2005/Patchtrail.git
-cd Patchtrail
+pipx install git+https://github.com/raunakkumar2005/Patchtrail.git
 ```
 
-### Windows PowerShell
+Then open a terminal in any project you want to contribute to:
 
-From a clone of this repository:
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
+```shell
+patchtrail
 ```
 
-Set the key for this PowerShell process. This prompts without echoing the
-secret, then exposes it to the CLI as an environment variable:
+Try `/oss analyze` first, or `/oss issues owner/repo` to look for an issue. Neither
+needs an API key. To update later, run `pipx upgrade patchtrail`.
+
+### Ask questions about the code
+
+Set a [free Gemini key](https://aistudio.google.com/app/apikey) in the terminal, then
+start `patchtrail` again. These commands ask for the key without showing it or saving
+it in your shell history.
+
+PowerShell:
 
 ```powershell
 $secureKey = Read-Host "Gemini API key" -AsSecureString
 $env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
 Remove-Variable secureKey
-patchtrail --project-root .
 ```
 
-When finished, clear the variable with `Remove-Item Env:GEMINI_API_KEY` or close
-the PowerShell session. The variable is inherited by child processes while it
-is set.
-
-### macOS and Linux
-
-From a clone of this repository:
+macOS and Linux:
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
+printf "Gemini API key: "; read -rs GEMINI_API_KEY; echo; export GEMINI_API_KEY
 ```
 
-Set the key for the current shell and start the CLI:
+The key lasts until you close the terminal, and programs started from it can read it.
+Patchtrail does not load `.env` files. Do not put the key in the repository,
+`AGENT.md`, or a permissions file.
 
-```bash
-export GEMINI_API_KEY="$(python -c 'import getpass; print(getpass.getpass("Gemini API key: "))')"
-patchtrail --project-root .
-unset GEMINI_API_KEY
-```
+### Tell me how it went
 
-The CLI exits with a clear error if `GEMINI_API_KEY` is missing. **There is no
-`.env` file loader**: the key belongs in the process environment, not in the
-repository, `AGENT.md`, a permissions file, or a command-line argument.
-When running from a source checkout, `python -m agent_cli.main` is also
-supported. A published package/release is not available yet.
+Type `/feedback` to open a short form on GitHub. It fills in your Patchtrail, system,
+and Python versions, and nothing is sent until you submit it.
 
 ## Using the CLI
 
@@ -148,6 +137,7 @@ Slash commands:
 | `/tree` | Show the project's folders and files. |
 | `/issues` | Show the last list of issues again. |
 | `/theme <name>` | Change colors: `dark`, `light`, `high-contrast`, or `colorblind-safe`. |
+| `/feedback` | Open a short feedback form on GitHub. |
 | `/oss ...` | Run an open-source repository workflow (below). |
 
 ### Open-source repository commands
@@ -196,7 +186,7 @@ Do not put secrets in `AGENT.md` or session messages.
 
 | Environment variable | Purpose | Default |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | Required Gemini API credential. | None |
+| `GEMINI_API_KEY` | Gemini API key for questions, edits, and `/oss summarize`. | None |
 | `GEMINI_MODEL` | Gemini model name used by chat and repository summaries. | `gemini-2.5-flash` |
 | `GITHUB_TOKEN` | Optional bearer token for GitHub issue queries; can provide access to private repositories and a higher API quota. | Unauthenticated public API |
 | `GITHUB_REPOSITORY_PRIVATE` | Set to `true` to require confirmation before source is sent for repository summarization. | `false` |
@@ -247,6 +237,7 @@ source checkout. The options are:
 | Option | Description |
 | --- | --- |
 | `--project-root PATH` | Root used by file tools and repository analysis. Defaults to the current directory. |
+| `--version` | Show the installed version. |
 | `--permissions PATH` | Load JSON permission rules from a file. |
 | `--debug-http` | Print Gemini request and streamed response JSON to stderr. |
 | `--context-window-tokens N` | Set the local context-usage budget. Defaults to `1000000`. |
@@ -352,9 +343,14 @@ python scripts/fake_agent.py
 
 ## Development and tests
 
-Install the editable package with development dependencies, then run:
+Clone the repository, install it with its development dependencies, and run the tests:
 
 ```bash
+git clone https://github.com/raunakkumar2005/Patchtrail.git
+cd Patchtrail
+python -m venv .venv
+source .venv/bin/activate   # PowerShell: .\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
 
@@ -374,15 +370,15 @@ python -m pytest -q tests\test_oss_summaries.py tests\test_oss_prep.py
 ### Demo recordings
 
 The recording at the top is a real session, with waiting time shortened. A longer
-[silent walkthrough](demo/patchtrail-demo-silent.mp4) shows an earlier version of
+[silent walkthrough](https://github.com/raunakkumar2005/Patchtrail/blob/main/demo/patchtrail-demo-silent.mp4) shows an earlier version of
 the interface.
 
 ## Project status
 
 Patchtrail is an early learning project under a working name. The [GitHub repository](https://github.com/raunakkumar2005/Patchtrail)
 is public; a package and GitHub release have not been published. See [the
-changelog](CHANGELOG.md) for the prepared `0.1.0` scope and [contribution
-guidance](CONTRIBUTING.md) for local development.
+changelog](https://github.com/raunakkumar2005/Patchtrail/blob/main/CHANGELOG.md) for the prepared `0.1.0` scope and [contribution
+guidance](https://github.com/raunakkumar2005/Patchtrail/blob/main/CONTRIBUTING.md) for local development.
 
 ## Limitations
 
@@ -406,14 +402,14 @@ guidance](CONTRIBUTING.md) for local development.
 
 ## License
 
-Patchtrail is distributed under the [MIT License](LICENSE).
+Patchtrail is distributed under the [MIT License](https://github.com/raunakkumar2005/Patchtrail/blob/main/LICENSE).
 
 ## Troubleshooting
 
-### `Set the GEMINI_API_KEY environment variable.`
+### Patchtrail says it needs a Gemini API key
 
-Set `GEMINI_API_KEY` in the same shell that launches the CLI. This project does
-not load `.env` files. In PowerShell, use the secure prompt in [Quick start](#quick-start).
+Set `GEMINI_API_KEY` in the same terminal that starts Patchtrail, as shown in
+[Quick start](#ask-questions-about-the-code), then start it again.
 
 ### Gemini returns an HTTP error or rate limit
 

@@ -2,6 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
+from agent_cli import __version__
 from agent_cli.agent import DEFAULT_MAX_ITERATIONS, CodingAgent
 from agent_cli.gemini import GeminiClient
 from agent_cli.oss.contribution import ContributionAnalyzer
@@ -20,21 +21,14 @@ from agent_cli.types import Message
 from agent_cli.ui.app import PlainTerminalUI, create_terminal_ui
 from agent_cli.ui.theme import THEMES, UIConfigStore
 
-API_KEY_HELP = """
-1. Create a free key: https://aistudio.google.com/app/apikey
-2. Set it in this terminal:
-     PowerShell:   $env:GEMINI_API_KEY = "your-key"
-     macOS/Linux:  export GEMINI_API_KEY="your-key"
-3. Run patchtrail again.
-
-To keep the key out of your shell history, see "Quick start" in the README.
-"""
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="patchtrail",
         description="An educational coding agent and open-source contribution companion.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"patchtrail {__version__}"
     )
     parser.add_argument(
         "--debug-http",
@@ -122,11 +116,7 @@ def main() -> None:
     except (SessionStoreError, PromptAssemblyError) as exc:
         parser.error(str(exc))
 
-    try:
-        llm = GeminiClient.from_environment(debug=args.debug_http)
-    except ValueError as exc:
-        # Usually a first run, so explain the fix instead of printing usage.
-        parser.exit(2, f"{exc}\n{API_KEY_HELP}")
+    llm = GeminiClient.from_environment(debug=args.debug_http)
 
     config_store = UIConfigStore()
     try:

@@ -10,6 +10,29 @@ import httpx
 from agent_cli.llm import LLMError
 from agent_cli.types import LLMEvent, Message, ToolSpec, ToolCall, Usage
 
+API_KEY_HELP = """\
+Asking questions and /oss summarize need a Gemini API key.
+
+1. Create a free key: https://aistudio.google.com/app/apikey
+2. Exit, then set it in your terminal:
+     PowerShell:   $env:GEMINI_API_KEY = "your-key"
+     macOS/Linux:  export GEMINI_API_KEY="your-key"
+3. Run patchtrail again.
+
+The other /oss commands work without a key."""
+
+
+class MissingKeyClient:
+    """Stands in for the model until the user sets an API key."""
+
+    def close(self) -> None:
+        pass
+
+    def stream(
+        self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> Iterator[LLMEvent]:
+        raise LLMError(API_KEY_HELP)
+
 
 class GeminiClient:
     """Direct REST adapter for Gemini's streaming generateContent endpoint."""
@@ -34,10 +57,12 @@ class GeminiClient:
         self._client = httpx.Client(timeout=timeout)
 
     @classmethod
-    def from_environment(cls, *, debug: bool = False) -> "GeminiClient":
-        api_key = os.getenv("GEMINI_API_KEY")
+    def from_environment(
+        cls, *, debug: bool = False
+    ) -> "GeminiClient | MissingKeyClient":
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key:
-            raise ValueError("Set the GEMINI_API_KEY environment variable.")
+            return MissingKeyClient()
         return cls(
             api_key=api_key,
             model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),

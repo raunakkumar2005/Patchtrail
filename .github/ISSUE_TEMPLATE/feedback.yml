@@ -1,0 +1,43 @@
+name: Feedback
+description: Two minutes on what worked and what did not. Short answers are fine.
+title: "Feedback: "
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What were you trying to do?
+      placeholder: Find a first issue in a project I use
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened? Where did you get stuck, if anywhere?
+    validations:
+      required: true
+  - type: dropdown
+    id: again
+    attributes:
+      label: Would you use Patchtrail again?
+      options:
+        - "Yes"
+        - Maybe
+        - "No"
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What one thing should change?
+  - type: input
+    id: version
+    attributes:
+      label: Patchtrail version
+      description: Filled in for you by /feedback. Otherwise run "patchtrail --version".
+  - type: input
+    id: setup
+    attributes:
+      label: System and Python version
+  - type: markdown
+    attributes:
+      value: This issue is public. Please leave out API keys and private code.

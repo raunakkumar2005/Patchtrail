@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import uuid
+import webbrowser
 from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
@@ -31,6 +32,7 @@ from agent_cli.events import (
     TurnFinished,
     UsageUpdate,
 )
+from agent_cli.gemini import API_KEY_HELP, MissingKeyClient
 from agent_cli.llm import LLMError
 from agent_cli.oss.tools import ContributionToolError, run_oss_analyze
 from agent_cli.sessions import SessionInfo, SessionStoreError
@@ -41,6 +43,7 @@ from agent_cli.ui.commands import (
     HELP_MARKDOWN,
     STOPPABLE_COMMANDS,
     CommandUsageError,
+    feedback_url,
     parse_oss_command,
 )
 from agent_cli.ui.input import PlainInput, PromptInput
@@ -50,6 +53,32 @@ from agent_cli.ui.renderer import (
     context_percent,
 )
 from agent_cli.ui.theme import THEMES, ThemePalette, UIConfigStore
+
+
+def _has_key(agent: CodingAgent) -> bool:
+    return not isinstance(getattr(agent, "llm", None), MissingKeyClient)
+
+
+def _open_feedback(renderer: PlainEventRenderer | RichEventRenderer) -> None:
+    url = feedback_url()
+    # Without a desktop, webbrowser may start a text browser in this terminal.
+    has_desktop = sys.platform in {"win32", "darwin"} or bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+    try:
+        opened = has_desktop and webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        opened = False
+    renderer.show_message(
+        "Opened the feedback form in your browser. If you cannot see it, use this link:"
+        if opened
+        else "Open this link to give feedback:"
+    )
+    renderer.show_message(url)
+    renderer.show_message(
+        "It fills in your Patchtrail, system, and Python versions. "
+        "Nothing is sent until you submit the form."
+    )
 
 
 def _show_oss_analysis(
@@ -74,6 +103,9 @@ def _run_oss_tool(
     if name == "OSSAnalyze":
         _show_oss_analysis(agent, renderer)
         return True
+    if name == "OSSSummarize" and not _has_key(agent):
+        renderer.show_message(API_KEY_HELP)
+        return False
     command = COMMAND_NAMES[name]
     with renderer.working(COMMAND_ACTIVITY[name], can_stop=name in STOPPABLE_COMMANDS):
         execution = agent.tools.execute_with_status(name, arguments or {})
@@ -155,6 +187,9 @@ class PlainTerminalUI(EventSink):
                 break
             if not user_text.strip():
                 continue
+            if user_text.strip().lower() == "/feedback":
+                _open_feedback(self.renderer)
+                continue
             if user_text.strip().lower().startswith("/oss"):
                 try:
                     name, arguments = parse_oss_command(user_text)
@@ -163,6 +198,9 @@ class PlainTerminalUI(EventSink):
                     self.emit(Error(str(exc)))
                 except KeyboardInterrupt:
                     self.emit(Error("Command interrupted by Ctrl+C."))
+                continue
+            if not _has_key(agent):
+                self.renderer.show_message(API_KEY_HELP)
                 continue
             try:
                 agent.run_turn(user_text)
@@ -292,11 +330,14 @@ class RichTerminalUI(EventSink):
 
     def run(self, agent: CodingAgent, session_id: str) -> None:
         self._agent = agent
+        if not _has_key(agent):
+            self.model = "no Gemini key"
         self.renderer.show_welcome(
             session_id,
             self.model,
             branch=self.branch,
             resumed=self._conversation_length(agent),
+            has_key=_has_key(agent),
         )
         while not self._exit_requested.is_set():
             # A command or an approved tool may have switched branches.
@@ -313,6 +354,9 @@ class RichTerminalUI(EventSink):
             if user_text.lstrip().startswith("/"):
                 if self._run_command(user_text):
                     break
+                continue
+            if not _has_key(agent):
+                self.renderer.show_message(API_KEY_HELP, "agent.warning")
                 continue
 
             self._cancel.clear()
@@ -374,6 +418,8 @@ class RichTerminalUI(EventSink):
                 )
         elif command == "/plan":
             self._plan_command(args)
+        elif command == "/feedback":
+            _open_feedback(self.renderer)
         elif command == "/tree":
             self.renderer.show_repository_tree(self.project_root)
         elif command == "/issues":

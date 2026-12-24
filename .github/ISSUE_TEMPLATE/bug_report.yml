@@ -1,0 +1,28 @@
+name: Bug report
+description: Something broke or gave a wrong result.
+labels: [bug]
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you run, and what happened?
+      description: Include the command and any error text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+  - type: input
+    id: version
+    attributes:
+      label: Patchtrail version
+      description: Run "patchtrail --version".
+  - type: input
+    id: setup
+    attributes:
+      label: System, Python version, and terminal
+      placeholder: Windows 11, Python 3.12, Windows Terminal
+  - type: markdown
+    attributes:
+      value: This issue is public. Please leave out API keys and private code.

@@ -1,6 +1,8 @@
+import threading
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from prompt_toolkit.application import create_app_session
@@ -20,12 +22,15 @@ from agent_cli.events import (
     TurnStarted,
     UsageUpdate,
 )
+from agent_cli.gemini import MissingKeyClient
 from agent_cli.main import main
 from agent_cli.permissions import PermissionManager
 from agent_cli.tools import ToolRegistry
 from agent_cli.ui.app import (
     PlainTerminalUI,
+    RichTerminalUI,
     _InterruptKeyWatcher,
+    _open_feedback,
     create_terminal_ui,
 )
 from agent_cli.ui.input import CommandCompleter, PromptInput
@@ -256,6 +261,10 @@ def test_issues_can_be_shown_again() -> None:
     renderer.show_ranked_issues(payload)
     text = console.export_text()
     assert "PR in another repo" in text and "#9" not in text
+    assert "GITHUB_TOKEN" not in text
+
+    renderer.show_ranked_issues({**payload, "rate_limit_remaining": 12})
+    assert "Set GITHUB_TOKEN" in console.export_text()
 
 
 @pytest.mark.parametrize(
@@ -284,11 +293,58 @@ def test_enter_sends_and_other_keys_add_lines(tmp_path: Path, keys, expected) ->
         assert prompt.read_user_message() == expected
 
 
-def test_missing_key_explains_the_fix(tmp_path: Path, monkeypatch, capsys) -> None:
+def run_plain(tmp_path: Path, monkeypatch, capsys, *lines: str) -> str:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr("sys.argv", ["patchtrail", "--project-root", str(tmp_path)])
-    with pytest.raises(SystemExit) as stopped:
-        main()
-    assert stopped.value.code == 2
-    message = capsys.readouterr().err
-    assert "aistudio.google.com" in message and "usage:" not in message
+    answers = iter([*lines, "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    main()
+    captured = capsys.readouterr()
+    return captured.out + captured.err
+
+
+def test_repository_commands_work_without_a_key(tmp_path, monkeypatch, capsys) -> None:
+    (tmp_path / "app.py").write_text("def start(): pass\n", encoding="utf-8")
+    output = run_plain(tmp_path, monkeypatch, capsys, "/oss map")
+    assert "app.py" in output and "aistudio.google.com" not in output
+
+
+@pytest.mark.parametrize("line", ["what is this?", "/oss summarize"])
+def test_missing_key_is_explained_only_when_needed(
+    tmp_path, monkeypatch, capsys, line
+) -> None:
+    output = run_plain(tmp_path, monkeypatch, capsys, line)
+    assert "aistudio.google.com" in output
+    assert "Permission required" not in output and "Error" not in output
+
+
+def test_rich_ui_without_a_key_does_not_start_a_turn(tmp_path, monkeypatch) -> None:
+    renderer, console = rich_renderer(width=100)
+    ui = object.__new__(RichTerminalUI)
+    ui.renderer, ui.console, ui.project_root = renderer, console, tmp_path
+    ui.branch = ""
+    ui._exit_requested = threading.Event()
+    lines = iter(["what is this?", None])
+    ui.user_input = SimpleNamespace(read_user_message=lambda: next(lines))
+    ui.run(SimpleNamespace(llm=MissingKeyClient(), messages=[]), "session")
+    text = console.export_text()
+    assert "These work right away" in text and "no Gemini key" in text
+    assert "need a Gemini API key" in text and "Goodbye." in text
+
+
+@pytest.mark.parametrize("opens", [True, False])
+def test_feedback_shows_a_link_with_only_version_details(monkeypatch, opens) -> None:
+    opened = []
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setattr(
+        "agent_cli.ui.app.webbrowser.open", lambda url: opened.append(url) or opens
+    )
+    output = StringIO()
+    _open_feedback(PlainEventRenderer(output=output))
+    query = parse_qs(urlsplit(opened[0]).query)
+    assert set(query) == {"template", "version", "setup"}
+    assert (Path(".github/ISSUE_TEMPLATE") / query["template"][0]).is_file()
+    assert opened[0] in output.getvalue()
+    assert ("Opened" in output.getvalue()) is opens
