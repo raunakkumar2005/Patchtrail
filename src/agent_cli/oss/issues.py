@@ -1,15 +1,39 @@
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+import time
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 import httpx
 
+from agent_cli.workspace import ensure_agent_directory
 
-ClaimStatus = Literal["unclaimed", "possibly_claimed", "open_pr"]
+
+ClaimStatus = Literal["unclaimed", "possibly_claimed", "open_pr", "unknown"]
+API_ROOT = "https://api.github.com"
+PAGE_SIZE = 100
+MAX_LABEL_PAGES = 5
+MAX_ISSUE_PAGES = 3
+MAX_LABELS = 5
+SEARCH_CACHE_SECONDS = 10 * 60
+CLAIM_CACHE_SECONDS = 6 * 60 * 60
+# Keep some quota for the user's next request.
+RESERVED_REQUESTS = 5
+_BEGINNER_LABEL = re.compile(
+    r"\b(?:good first|help wanted|first[- ]timers?|beginner|newcomer|"
+    r"up for grabs|easy|starter)\b"
+)
+
+
+class GitHubError(RuntimeError):
+    """Raised when GitHub data could not be fetched."""
+
+
+def is_beginner_label(name: str) -> bool:
+    return _BEGINNER_LABEL.search(re.sub(r"[-_:/]+", " ", name.casefold())) is not None
 
 
 @dataclass(frozen=True)
@@ -44,7 +68,7 @@ class RankedIssue:
     comments: int
     updated_at: str
     score: IssueScore
-    claim_status: ClaimStatus = "unclaimed"
+    claim_status: ClaimStatus = "unknown"
     claim_evidence: list[ClaimEvidence] = field(default_factory=list)
 
 
@@ -57,6 +81,7 @@ class IssueSearchResult:
     rate_limit_reset: str | None
     from_cache: bool
     stale: bool
+    notice: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -74,6 +99,8 @@ class IssueFinder:
         self.token = token if token is not None else os.getenv("GITHUB_TOKEN")
         self.timeout = timeout
         self.cache_path = self.project_root / ".agent" / "github-issues.json"
+        self._remaining: int | None = None
+        self._reset: str | None = None
 
     def search(self, owner: str, repository: str) -> IssueSearchResult:
         owner = owner.strip()
@@ -84,200 +111,216 @@ class IssueFinder:
             raise ValueError("GitHub repository must contain only letters, digits, dots, underscores, or hyphens.")
         key = f"{owner}/{repository}"
         cache = self._read_cache()
+        entry = cache.get(key)
+        if not isinstance(entry, dict) or not isinstance(entry.get("issues"), list):
+            entry = None
+        if entry is not None and self._age(entry) < SEARCH_CACHE_SECONDS:
+            return self._result_from_dict(owner, repository, entry, stale=False)
+
+        try:
+            labels = self._beginner_labels(owner, repository)
+            payload, complete = self._labelled_issues(owner, repository, labels)
+        except GitHubError as exc:
+            if entry is None:
+                raise
+            return self._result_from_dict(
+                owner, repository, entry, stale=True,
+                notice=f"Showing saved results because the refresh failed: {exc}",
+            )
+
+        notice = ""
+        if not labels:
+            notice = "This repository has no beginner-friendly labels."
+        elif not complete:
+            notice = "This repository has more labelled issues than were checked."
+        elif not payload:
+            notice = f"No open issues carry these labels: {', '.join(labels)}."
+        claims = entry.get("claims") if entry is not None else None
+        claims = claims if isinstance(claims, dict) else {}
+        ranked = self._add_claim_status(
+            owner,
+            repository,
+            self._rank(payload),
+            claims,
+            top_n=20 if self.token else 10,
+        )
+        result = IssueSearchResult(
+            owner=owner,
+            repository=repository,
+            issues=ranked,
+            rate_limit_remaining=self._remaining,
+            rate_limit_reset=self._reset,
+            from_cache=False,
+            stale=False,
+            notice=notice,
+        )
+        cache[key] = {
+            "fetched_at": time.time(),
+            "issues": [asdict(issue) for issue in ranked],
+            "remaining": self._remaining,
+            "reset": self._reset,
+            "notice": notice,
+            "claims": claims,
+        }
+        self._write_cache(cache)
+        return result
+
+    def fetch_issue(self, owner: str, repository: str, number: int) -> tuple[str, str]:
+        """Return the title and body of one issue."""
+        payload = self._get(f"/repos/{owner}/{repository}/issues/{number}")
+        if not isinstance(payload, dict) or not payload.get("title"):
+            raise GitHubError("GitHub returned an unexpected issue response.")
+        if "pull_request" in payload:
+            raise GitHubError("that number is a pull request, not an issue.")
+        return str(payload["title"]).strip(), str(payload.get("body") or "").strip()
+
+    def _get(self, path: str, **params: object) -> object:
         headers = {"Accept": "application/vnd.github+json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
-        entry = cache.get(key)
-        if isinstance(entry, dict) and isinstance(entry.get("etag"), str):
-            headers["If-None-Match"] = entry["etag"]
-
-        url = f"https://api.github.com/repos/{owner}/{repository}/issues"
-        params = {
-            "state": "open",
-            "per_page": 100,
-            "sort": "updated",
-            "direction": "desc",
-        }
         try:
             response = httpx.get(
-                url,
+                f"{API_ROOT}{path}",
                 params=params,
                 headers=headers,
                 timeout=self.timeout,
                 follow_redirects=True,
             )
         except httpx.HTTPError as exc:
-            return self._cached_result(key, owner, repository, 0, None, True, exc)
-
+            detail = str(exc) or type(exc).__name__
+            raise GitHubError(f"could not reach GitHub ({detail}).") from exc
         remaining = self._header_int(response, "x-ratelimit-remaining")
+        if remaining is not None:
+            self._remaining = remaining
         reset_epoch = self._header_int(response, "x-ratelimit-reset")
-        reset = (
-            datetime.fromtimestamp(reset_epoch, timezone.utc).isoformat()
-            if reset_epoch is not None
-            else None
-        )
-        if response.status_code == 304:
-            if isinstance(entry, dict) and isinstance(entry.get("issues"), list):
-                result = self._result_from_dict(
-                    owner,
-                    repository,
-                    entry,
-                    remaining,
-                    reset,
-                    True,
-                )
-                return result
+        if reset_epoch is not None:
+            self._reset = datetime.fromtimestamp(
+                reset_epoch, timezone.utc
+            ).isoformat()
+        if response.status_code in {403, 429} and self._remaining == 0:
+            hint = "" if self.token else " Set GITHUB_TOKEN for a higher limit."
+            raise GitHubError(
+                f"GitHub's rate limit is used up until {self._reset}.{hint}"
+            )
+        if response.status_code == 404:
+            raise GitHubError("GitHub returned HTTP 404: not found, or it is private.")
         if response.status_code >= 400:
-            return self._cached_result(
-                key,
-                owner,
-                repository,
-                remaining,
-                reset,
-                True,
-                RuntimeError(f"GitHub API returned HTTP {response.status_code}: {response.text[:300]}"),
+            raise GitHubError(
+                f"GitHub returned HTTP {response.status_code}: {response.text[:300]}"
             )
         try:
-            payload = response.json()
-        except json.JSONDecodeError as exc:
-            return self._cached_result(
-                key,
-                owner,
-                repository,
-                remaining,
-                reset,
-                True,
-                exc,
-            )
-        if not isinstance(payload, list):
-            return self._cached_result(
-                key,
-                owner,
-                repository,
-                remaining,
-                reset,
-                True,
-                RuntimeError("GitHub issues response was not a JSON list."),
-            )
+            return response.json()
+        except ValueError as exc:
+            raise GitHubError("GitHub returned invalid JSON.") from exc
 
-        ranked = self._rank(payload)
-        cache_entry = cache.get(key)
-        timeline_cache = (
-            cache_entry.get("timelines", {})
-            if isinstance(cache_entry, dict)
-            and isinstance(cache_entry.get("timelines"), dict)
-            else {}
+    def _get_pages(
+        self, path: str, max_pages: int, **params: object
+    ) -> tuple[list[dict[str, object]], bool]:
+        """Collect list pages; the flag says whether the last page was reached."""
+        items: list[dict[str, object]] = []
+        for page in range(1, max_pages + 1):
+            payload = self._get(path, per_page=PAGE_SIZE, page=page, **params)
+            if not isinstance(payload, list):
+                raise GitHubError("GitHub returned an unexpected list response.")
+            items.extend(item for item in payload if isinstance(item, dict))
+            if len(payload) < PAGE_SIZE:
+                return items, True
+        return items, False
+
+    def _beginner_labels(self, owner: str, repository: str) -> list[str]:
+        labels, _ = self._get_pages(
+            f"/repos/{owner}/{repository}/labels", MAX_LABEL_PAGES
         )
-        ranked = self._add_claim_status(
-            owner,
-            repository,
-            ranked,
-            headers,
-            remaining,
-            timeline_cache,
-            top_n=20,
+        names = [str(label.get("name") or "") for label in labels]
+        matching = [name for name in names if is_beginner_label(name)]
+        # Prefer the two conventional labels when a repository has many.
+        matching.sort(
+            key=lambda name: not re.search(r"good.first|help.wanted", name, re.I)
         )
-        result = IssueSearchResult(
-            owner=owner,
-            repository=repository,
-            issues=ranked,
-            rate_limit_remaining=remaining,
-            rate_limit_reset=reset,
-            from_cache=False,
-            stale=False,
-        )
-        cache[key] = {
-            "etag": response.headers.get("etag"),
-            "issues": [asdict(issue) for issue in ranked],
-            "remaining": remaining,
-            "reset": reset,
-            "timelines": timeline_cache,
-        }
-        self._write_cache(cache)
-        return result
+        return matching[:MAX_LABELS]
+
+    def _labelled_issues(
+        self, owner: str, repository: str, labels: list[str]
+    ) -> tuple[list[object], bool]:
+        # GitHub treats several labels as "all of", so query them one at a time.
+        found: dict[object, object] = {}
+        complete = True
+        for label in labels:
+            items, reached_end = self._get_pages(
+                f"/repos/{owner}/{repository}/issues",
+                MAX_ISSUE_PAGES,
+                state="open",
+                labels=label,
+                sort="updated",
+                direction="desc",
+            )
+            complete = complete and reached_end
+            found.update((item.get("number"), item) for item in items)
+        return list(found.values()), complete
 
     def _add_claim_status(
         self,
         owner: str,
         repository: str,
         issues: list[RankedIssue],
-        headers: dict[str, str],
-        remaining: int | None,
-        timeline_cache: dict[str, object],
+        claims: dict[str, object],
         *,
         top_n: int,
     ) -> list[RankedIssue]:
+        """Check the top issues; anything unchecked stays "unknown"."""
         enriched: list[RankedIssue] = []
         for issue in issues[:top_n]:
-            cached = timeline_cache.get(str(issue.number))
-            if isinstance(cached, list):
-                events = cached
-            else:
-                events = self._fetch_timeline(
-                    owner,
-                    repository,
-                    issue.number,
-                    headers,
-                )
-                if events is not None:
-                    timeline_cache[str(issue.number)] = events
-            evidence = self._claim_evidence(events or [])
+            evidence = self._cached_claims(claims.get(str(issue.number)), issue)
+            if evidence is None:
+                if self._remaining is not None and self._remaining <= RESERVED_REQUESTS:
+                    enriched.append(issue)
+                    continue
+                try:
+                    events, _ = self._get_pages(
+                        f"/repos/{owner}/{repository}/issues/{issue.number}/timeline",
+                        10,
+                    )
+                except GitHubError:
+                    enriched.append(issue)
+                    continue
+                evidence = self._claim_evidence(events)
+                claims[str(issue.number)] = {
+                    "fetched_at": time.time(),
+                    "updated_at": issue.updated_at,
+                    "evidence": [asdict(item) for item in evidence],
+                }
             status: ClaimStatus = "unclaimed"
             if any(item.kind == "cross_referenced_pr_open" for item in evidence):
                 status = "open_pr"
             elif evidence:
                 status = "possibly_claimed"
             enriched.append(
-                RankedIssue(
-                    number=issue.number,
-                    title=issue.title,
-                    url=issue.url,
-                    labels=issue.labels,
-                    assignees=issue.assignees,
-                    comments=issue.comments,
-                    updated_at=issue.updated_at,
-                    score=issue.score,
-                    claim_status=status,
-                    claim_evidence=evidence,
-                )
+                replace(issue, claim_status=status, claim_evidence=evidence)
             )
-        enriched.extend(issues[top_n:])
-        return enriched
+        return enriched + issues[top_n:]
 
-    def _fetch_timeline(
-        self,
-        owner: str,
-        repository: str,
-        issue_number: int,
-        headers: dict[str, str],
-    ) -> list[dict[str, object]] | None:
-        events: list[dict[str, object]] = []
-        page = 1
-        while page <= 10:
-            try:
-                response = httpx.get(
-                    f"https://api.github.com/repos/{owner}/{repository}/issues/"
-                    f"{issue_number}/timeline",
-                    params={"per_page": 100, "page": page},
-                    headers={**headers, "Accept": "application/vnd.github+json"},
-                    timeout=self.timeout,
-                    follow_redirects=True,
-                )
-            except httpx.HTTPError:
-                return None
-            if response.status_code >= 400:
-                return None
-            try:
-                payload = response.json()
-            except json.JSONDecodeError:
-                return None
-            if not isinstance(payload, list):
-                return None
-            events.extend(item for item in payload if isinstance(item, dict))
-            if len(payload) < 100:
-                break
-            page += 1
-        return events
+    @classmethod
+    def _cached_claims(
+        cls, entry: object, issue: RankedIssue
+    ) -> list[ClaimEvidence] | None:
+        if (
+            not isinstance(entry, dict)
+            or cls._age(entry) >= CLAIM_CACHE_SECONDS
+            or entry.get("updated_at") != issue.updated_at
+        ):
+            return None
+        try:
+            return [ClaimEvidence(**item) for item in entry["evidence"]]
+        except (KeyError, TypeError):
+            return None
+
+    @staticmethod
+    def _age(entry: dict[str, object]) -> float:
+        fetched_at = entry.get("fetched_at")
+        if not isinstance(fetched_at, (int, float)):
+            return float("inf")
+        age = time.time() - fetched_at
+        return age if age >= 0 else float("inf")
 
     @staticmethod
     def _claim_evidence(
@@ -383,11 +426,7 @@ class IssueFinder:
                 if isinstance(label, dict) and isinstance(label.get("name"), str)
             ]
             label_text = " ".join(labels).casefold()
-            if not (
-                "good first issue" in label_text
-                or "good-first-issue" in label_text
-                or "help wanted" in label_text
-            ):
+            if not any(is_beginner_label(label) for label in labels):
                 continue
             if any(
                 phrase in label_text
@@ -509,43 +548,21 @@ class IssueFinder:
 
     def _write_cache(self, cache: dict[str, object]) -> None:
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_agent_directory(self.project_root)
             temporary = self.cache_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
             temporary.replace(self.cache_path)
         except OSError:
             pass
 
-    def _cached_result(
-        self,
-        key: str,
-        owner: str,
-        repository: str,
-        remaining: int | None,
-        reset: str | None,
-        stale: bool,
-        error: BaseException,
-    ) -> IssueSearchResult:
-        entry = self._read_cache().get(key)
-        if isinstance(entry, dict) and isinstance(entry.get("issues"), list):
-            return self._result_from_dict(
-                owner,
-                repository,
-                entry,
-                remaining,
-                reset,
-                stale,
-            )
-        raise RuntimeError(str(error)) from error
-
     def _result_from_dict(
         self,
         owner: str,
         repository: str,
         entry: dict[str, object],
-        remaining: int | None,
-        reset: str | None,
+        *,
         stale: bool,
+        notice: str = "",
     ) -> IssueSearchResult:
         issues: list[RankedIssue] = []
         for item in entry["issues"]:
@@ -563,7 +580,7 @@ class IssueFinder:
                 payload_item = {
                     **item,
                     "score": issue_score,
-                    "claim_status": item.get("claim_status", "unclaimed"),
+                    "claim_status": item.get("claim_status", "unknown"),
                     "claim_evidence": evidence,
                 }
                 issues.append(RankedIssue(**payload_item))
@@ -573,8 +590,11 @@ class IssueFinder:
             owner=owner,
             repository=repository,
             issues=issues,
-            rate_limit_remaining=remaining if remaining is not None else entry.get("remaining"),
-            rate_limit_reset=reset or entry.get("reset"),
+            rate_limit_remaining=(
+                self._remaining if self._remaining is not None else entry.get("remaining")
+            ),
+            rate_limit_reset=self._reset or entry.get("reset"),
             from_cache=True,
             stale=stale,
+            notice=notice or str(entry.get("notice") or ""),
         )

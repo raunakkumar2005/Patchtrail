@@ -79,6 +79,7 @@ def test_compaction_summarizes_old_turns_and_keeps_system_and_recent_verbatim(
         context_window_tokens=900,
         compaction_threshold=0.4,
         recent_turns_to_keep=1,
+        system_prompt="You are a helpful coding assistant.",
     )
     old_user_text = "old context " * 90
     current_user_text = "latest request " * 90

@@ -1,7 +1,7 @@
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from datetime import datetime, timezone
 
 import httpx
 
@@ -45,6 +45,24 @@ def test_repo_map_extracts_python_symbols_imports_and_cache(
     assert "main.py" in str(repo_map.reading_order)
     assert repo_map.import_counts["pkg"] == 1
     assert (tmp_path / ".agent" / "repo-map.json").is_file()
+
+
+def test_repo_map_cache_tracks_uncommitted_source_content(tmp_path: Path) -> None:
+    source = tmp_path / "src" / "module.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("def before_edit():\n    pass\n", encoding="utf-8")
+
+    mapper = RepositoryMapper(tmp_path)
+    first = mapper.map().modules[0]
+    source.write_text("def after_edit():\n    pass\n", encoding="utf-8")
+    second = mapper.map().modules[0]
+
+    content = source.read_bytes()
+    expected_blob = f"blob {len(content)}\0".encode("ascii") + content
+    expected_hash = hashlib.sha1(expected_blob).hexdigest()
+    assert first.blob_hash != second.blob_hash
+    assert second.blob_hash == expected_hash
+    assert "after_edit" in {symbol.name for symbol in second.symbols}
 
 
 def test_history_miner_reports_hotspots_ownership_and_coupling(
@@ -121,10 +139,17 @@ def test_issue_finder_filters_scores_and_displays_rate_headers(
         },
     ]
 
-    def fake_get(url, **kwargs):
+    def fake_get(url, *, params, **kwargs):
+        if url.endswith("/labels"):
+            body = [{"name": "good first issue"}, {"name": "bug"}]
+        elif url.endswith("/timeline"):
+            body = []
+        else:
+            assert params["labels"] == "good first issue"
+            body = payload
         return httpx.Response(
             200,
-            json=payload,
+            json=body,
             headers={
                 "etag": '"test-etag"',
                 "x-ratelimit-remaining": "57",
@@ -138,6 +163,7 @@ def test_issue_finder_filters_scores_and_displays_rate_headers(
 
     assert [issue.number for issue in result.issues] == [12]
     assert result.issues[0].score.total > 0
+    assert result.issues[0].claim_status == "unclaimed"
     assert result.rate_limit_remaining == 57
     assert result.from_cache is False
     assert (tmp_path / ".agent" / "github-issues.json").is_file()
@@ -190,6 +216,60 @@ def test_repo_history_issue_tools_are_registered_read_only(
     assert registry.tools["OSSMap"].spec.parameters["required"] == []
     assert registry.execute_with_status("OSSMap", {}).outcome == "success"
     assert registry.execute_with_status("OSSHistory", {}).outcome == "success"
+
+
+def test_repo_map_tool_keeps_large_repository_response_bounded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    for index in range(60):
+        (source / f"module_{index}.py").write_text(
+            f"def handler_{index}():\n    return {index}\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        "agent_cli.oss.repo_map.subprocess.run",
+        lambda command, **kwargs: SimpleNamespace(stdout="a" * 40),
+    )
+    registry = ToolRegistry(tmp_path)
+    register_repo_tools(registry, project_root=tmp_path)
+
+    execution = registry.execute_with_status("OSSMap", {})
+    payload = json.loads(execution.result)
+
+    assert execution.outcome == "success"
+    assert len(execution.result) < registry.max_output_chars
+    assert payload["indexed_module_count"] == 60
+    assert len(payload["modules"]) == 30
+    assert payload["modules_omitted"] == 30
+    assert payload["next_offset"] == 30
+
+    second_page = registry.execute_with_status(
+        "OSSMap",
+        {"offset": 30, "limit": 30},
+    )
+    second_payload = json.loads(second_page.result)
+    first_paths = {item["path"] for item in payload["modules"]}
+    second_paths = {item["path"] for item in second_payload["modules"]}
+    assert second_payload["offset"] == 30
+    assert second_payload["next_offset"] is None
+    assert first_paths.isdisjoint(second_paths)
+
+
+def test_repo_map_file_limit_is_deterministic_and_reported(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    for index in range(2_005):
+        (source / f"module_{index:04}.py").write_text("", encoding="utf-8")
+
+    mapper = RepositoryMapper(tmp_path)
+    selected = mapper._source_files()
+
+    assert len(selected) == 2_000
+    assert selected[0].name == "module_0000.py"
+    assert selected[-1].name == "module_1999.py"
+    assert mapper.files_not_indexed == 5
 
 
 def test_tree_sitter_golden_python_javascript_and_typescript() -> None:

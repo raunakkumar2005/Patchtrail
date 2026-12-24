@@ -1,4 +1,5 @@
 import json
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,12 +21,19 @@ from agent_cli.events import (
     TurnStarted,
     UsageUpdate,
 )
-from agent_cli.llm import LLMClient, LLMError
+from agent_cli.llm import LLMCancelled, LLMClient, LLMError, stream_with_cancel
 from agent_cli.permissions import PermissionManager
 from agent_cli.prompt import BASE_INSTRUCTIONS
 from agent_cli.sessions import SessionStore, SessionStoreError
-from agent_cli.tools import ToolRegistry, truncate_output
+from agent_cli.tools import ToolExecution, ToolRegistry, truncate_output
 from agent_cli.types import LLMEvent, Message, ToolCall, ToolSpec, Usage
+
+
+DEFAULT_MAX_ITERATIONS = 50
+FINISH_NOTICES = {
+    "MAX_TOKENS": "The reply was cut off at the model's output limit; ask it to continue.",
+    "MALFORMED_FUNCTION_CALL": "The model produced an invalid tool call; try again.",
+}
 
 
 class AgentLoopError(RuntimeError):
@@ -41,7 +49,7 @@ class CodingAgent:
         self,
         llm: LLMClient,
         *,
-        max_iterations: int = 8,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
         project_root: Path | None = None,
         tool_registry: ToolRegistry | None = None,
         event_sink: EventSink | None = None,
@@ -82,6 +90,7 @@ class CodingAgent:
                 permission_resolver=self.event_sink.request_permission,
             ),
         )
+        self.tools.is_cancelled = self.event_sink.is_cancelled
         if messages is not None:
             if not messages or messages[0].role != "system":
                 raise ValueError("Restored conversation must start with a system message.")
@@ -104,6 +113,11 @@ class CodingAgent:
             self._emit(Error(str(exc)))
             self._emit(TurnFinished("interrupted"))
             raise
+        except LLMCancelled as exc:
+            interrupted = AgentInterrupted("Turn interrupted.")
+            self._emit(Error(str(interrupted)))
+            self._emit(TurnFinished("interrupted"))
+            raise interrupted from exc
         except (AgentLoopError, LLMError, SessionStoreError) as exc:
             self._emit(Error(str(exc)))
             self._emit(TurnFinished("error"))
@@ -135,6 +149,7 @@ class CodingAgent:
 
     def _run_turn(self, user_text: str) -> None:
         self._emit(TurnStarted(user_text))
+        self.messages = answer_open_tool_calls(self.messages)
         self.messages.append(Message(role="user", content=user_text))
         self._persist()
         tool_specs = self.tools.specs()
@@ -150,9 +165,9 @@ class CodingAgent:
             tool_calls: list[ToolCall] = []
             usage: Usage | None = None
             saw_response = False
+            finish_reason: str | None = None
 
-            for event in self.llm.stream(self.messages, tool_specs):
-                self._check_cancelled()
+            for event in self._stream(self.messages, tool_specs):
                 if event.kind == "text_delta":
                     saw_response = True
                     assistant_text.append(event.text)
@@ -164,11 +179,16 @@ class CodingAgent:
                     tool_calls.append(event.tool_call)
                 elif event.kind == "usage":
                     usage = event.usage
+                elif event.kind == "finish":
+                    finish_reason = event.finish_reason
                 else:
                     raise LLMError(f"Unknown model event kind: {event.kind}")
 
             if not saw_response:
-                raise LLMError("Model returned no text or tool calls.")
+                raise LLMError(
+                    self._finish_notice(finish_reason)
+                    or "Model returned no text or tool calls."
+                )
 
             self._record_usage(
                 tool_specs,
@@ -187,6 +207,9 @@ class CodingAgent:
                 )
             )
             self._persist()
+            notice = self._finish_notice(finish_reason)
+            if notice:
+                self._emit(Error(notice))
             if not tool_calls:
                 self._emit(TurnFinished("complete"))
                 return
@@ -200,10 +223,12 @@ class CodingAgent:
                         arguments=call.arguments,
                     )
                 )
-                execution = self.tools.execute_with_status(
-                    call.name, call.arguments
+                execution = (
+                    ToolExecution("Skipped: the user interrupted this turn.", "denied")
+                    if self.event_sink.is_cancelled()
+                    else self.tools.execute_with_status(call.name, call.arguments)
                 )
-                result = truncate_output(execution.result, 8_000)
+                result = execution.result
                 self._emit(
                     ToolCallFinished(
                         call_id=call_id,
@@ -216,12 +241,29 @@ class CodingAgent:
                     Message(role="tool", name=call.name, content=result)
                 )
                 self._persist()
-            self._trim_old_tool_outputs()
+            # Never trim results the model has not seen yet.
+            self._trim_old_tool_outputs(keep=max(3, len(tool_calls)))
             self._persist()
 
         raise AgentLoopError(
             f"Stopped after {self.max_iterations} model iterations; "
-            "the model kept requesting tools."
+            "the model kept requesting tools. Send another message to continue, "
+            "or raise --max-iterations."
+        )
+
+    def _stream(
+        self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+    ) -> Iterator[LLMEvent]:
+        return stream_with_cancel(
+            self.llm, messages, tools, self.event_sink.is_cancelled
+        )
+
+    @staticmethod
+    def _finish_notice(reason: str | None) -> str | None:
+        if reason in {None, "STOP", "FINISH_REASON_UNSPECIFIED"}:
+            return None
+        return FINISH_NOTICES.get(
+            str(reason), f"The model stopped early (reason: {reason})."
         )
 
     def _record_usage(
@@ -345,11 +387,13 @@ class CodingAgent:
         prompt_estimate = estimate_tokens(summary_request)
         text: list[str] = []
         usage: Usage | None = None
-        for event in self.llm.stream(summary_request, []):
+        for event in self._stream(summary_request, []):
             if event.kind == "text_delta":
                 text.append(event.text)
             elif event.kind == "usage":
                 usage = event.usage
+            elif event.kind == "finish":
+                continue
             elif event.kind == "tool_call":
                 raise LLMError("Context summarization unexpectedly requested a tool.")
             else:
@@ -367,13 +411,13 @@ class CodingAgent:
         )
         return summary
 
-    def _trim_old_tool_outputs(self) -> None:
+    def _trim_old_tool_outputs(self, keep: int = 3) -> None:
         tool_message_indices = [
             index
             for index, message in enumerate(self.messages)
             if message.role == "tool"
         ]
-        for index in tool_message_indices[:-3]:
+        for index in tool_message_indices[:-keep]:
             message = self.messages[index]
             self.messages[index] = replace(
                 message, content=truncate_output(message.content, 1_200)
@@ -389,3 +433,30 @@ class CodingAgent:
     def _check_cancelled(self) -> None:
         if self.event_sink.is_cancelled():
             raise AgentInterrupted("Turn interrupted.")
+
+
+def answer_open_tool_calls(messages: list[Message]) -> list[Message]:
+    """Give every tool call a result, since providers reject unanswered calls.
+
+    A turn killed while a tool was running (Ctrl+C, a crash) leaves calls
+    without results in the history or in a resumed session.
+    """
+    repaired: list[Message] = []
+    pending: list[ToolCall] = []
+
+    def close() -> None:
+        repaired.extend(
+            Message(role="tool", name=call.name, content="Interrupted: no result.")
+            for call in pending
+        )
+        pending.clear()
+
+    for message in messages:
+        if message.role == "tool" and pending:
+            pending.pop(0)
+        elif message.role != "tool":
+            close()
+            pending.extend(message.tool_calls)
+        repaired.append(message)
+    close()
+    return repaired

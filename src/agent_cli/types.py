@@ -3,7 +3,7 @@ from typing import Literal
 
 
 Role = Literal["system", "user", "assistant", "tool"]
-EventKind = Literal["text_delta", "tool_call", "usage"]
+EventKind = Literal["text_delta", "tool_call", "usage", "finish"]
 
 
 @dataclass(frozen=True)
@@ -41,3 +41,4 @@ class LLMEvent:
     text: str = ""
     tool_call: ToolCall | None = None
     usage: Usage | None = None
+    finish_reason: str | None = None

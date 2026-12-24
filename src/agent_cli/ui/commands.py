@@ -1,3 +1,54 @@
+import re
+
+
+class CommandUsageError(ValueError):
+    """Raised when a slash command is not written correctly."""
+
+
+OSS_USAGE = (
+    "Usage: /oss analyze | map | history [count] | issues owner/repo | "
+    "summarize [count] | plan <issue> | pr-prep"
+)
+
+
+def parse_oss_command(text: str) -> tuple[str, dict[str, object]]:
+    """Turn an `/oss` command into a tool name and its arguments.
+
+    The text is not shell-split, so issue titles may contain quotes and
+    apostrophes.
+    """
+    match = re.fullmatch(r"/oss\s+(\S+)(?:\s+(.+))?", text.strip(), re.I | re.S)
+    if match is None:
+        raise CommandUsageError(OSS_USAGE)
+    action, rest = match[1].casefold(), (match[2] or "").strip()
+    simple = {"analyze": "OSSAnalyze", "map": "OSSMap", "pr-prep": "OSSPRPrep"}
+    counted = {
+        "history": ("OSSHistory", "sample_size"),
+        "summarize": ("OSSSummarize", "max_files"),
+    }
+    if action in simple and not rest:
+        return simple[action], {}
+    if action in counted:
+        name, argument = counted[action]
+        if not rest:
+            return name, {}
+        if rest.isdecimal():
+            return name, {argument: int(rest)}
+        raise CommandUsageError(f"Usage: /oss {action} [<count>]")
+    if action == "issues":
+        parts = rest.split("/")
+        if len(parts) != 2 or not all(parts):
+            raise CommandUsageError("Usage: /oss issues owner/repo")
+        return "OSSIssues", {"owner": parts[0], "repository": parts[1]}
+    if action == "plan":
+        if not rest:
+            raise CommandUsageError(
+                "Usage: /oss plan <issue number, owner/repo#number, URL, or text>"
+            )
+        return "OSSPlan", {"issue": rest}
+    raise CommandUsageError(OSS_USAGE)
+
+
 COMMAND_META = {
     "/help": "Show terminal UI commands",
     "/clear": "Clear visible terminal output",
@@ -28,7 +79,8 @@ HELP_MARKDOWN = """\
 - `/oss history [<count>]` — show hotspots, ownership, and coupled files.
 - `/oss issues <owner/repo>` — rank beginner-friendly open issues.
 - `/oss summarize [<count>]` — summarize modules with the model, with cache and progress.
-- `/oss plan <issue>` — create a local branch and draft an implementation plan.
+- `/oss plan <issue>` — create or reuse a local branch and draft a plan. Takes a
+  number, `owner/repo#number`, an issue URL, or pasted text.
 - `/oss pr-prep` — run checklist commands and draft commit/PR text without publishing.
 - `/exit` or `/quit` — exit.
 

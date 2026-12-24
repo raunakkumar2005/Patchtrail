@@ -1,7 +1,6 @@
 from pathlib import Path
-from subprocess import TimeoutExpired
-from types import SimpleNamespace
 
+from agent_cli.process import ProcessResult
 from agent_cli.tools import ToolRegistry
 
 
@@ -102,9 +101,9 @@ def test_bash_captures_output_and_uses_project_working_directory(
 
     def fake_run(command, **kwargs):
         invocations.append((command, kwargs))
-        return SimpleNamespace(returncode=0, stdout="hello", stderr="warning")
+        return ProcessResult(0, "hello", "warning")
 
-    monkeypatch.setattr("agent_cli.tools.subprocess.run", fake_run)
+    monkeypatch.setattr("agent_cli.tools.run_process", fake_run)
     registry = ToolRegistry(tmp_path, bash_timeout=4)
 
     result = registry.execute("Bash", {"command": "printf hello"})
@@ -120,9 +119,9 @@ def test_bash_timeout_returns_partial_captured_output(tmp_path: Path, monkeypatc
     monkeypatch.setattr("agent_cli.tools.shutil.which", lambda _: "bash")
 
     def fake_run(command, **kwargs):
-        raise TimeoutExpired(command, kwargs["timeout"], output="partial", stderr="stuck")
+        return ProcessResult(1, "partial", "stuck", stopped="timeout")
 
-    monkeypatch.setattr("agent_cli.tools.subprocess.run", fake_run)
+    monkeypatch.setattr("agent_cli.tools.run_process", fake_run)
     registry = ToolRegistry(tmp_path, bash_timeout=2)
 
     result = registry.execute("Bash", {"command": "sleep 10"})

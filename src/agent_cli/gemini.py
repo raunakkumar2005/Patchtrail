@@ -93,10 +93,14 @@ class GeminiClient:
                             emitted_event = True
                             yield event
                     return
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            except httpx.TransportError as exc:
+                # Includes timeouts, refused connections, and dropped streams.
                 if emitted_event or attempt >= self.max_retries:
-                    raise LLMError(f"Gemini network request failed: {exc}") from exc
+                    detail = str(exc) or type(exc).__name__
+                    raise LLMError(f"Gemini network request failed: {detail}") from exc
                 time.sleep(2**attempt)
+            except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
+                raise LLMError(f"Gemini request failed: {exc}") from exc
 
         raise LLMError("Gemini request ended without a response.")
 
@@ -106,11 +110,18 @@ class GeminiClient:
         system_text = "\n\n".join(
             message.content for message in messages if message.role == "system"
         )
-        contents = [
-            self._to_gemini_content(message)
-            for message in messages
-            if message.role != "system"
-        ]
+        contents: list[dict[str, object]] = []
+        previous_role = ""
+        for message in messages:
+            if message.role == "system":
+                continue
+            content = self._to_gemini_content(message)
+            if message.role == "tool" and previous_role == "tool":
+                # Gemini expects all results of one parallel call in one turn.
+                contents[-1]["parts"].extend(content["parts"])  # type: ignore
+            else:
+                contents.append(content)
+            previous_role = message.role
         payload: dict[str, object] = {"contents": contents}
         if system_text:
             payload["systemInstruction"] = {"parts": [{"text": system_text}]}
@@ -185,6 +196,10 @@ class GeminiClient:
         candidates = chunk.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             feedback = chunk.get("promptFeedback")
+            if isinstance(feedback, dict) and feedback.get("blockReason"):
+                raise LLMError(
+                    f"Gemini blocked the request: {feedback['blockReason']}."
+                )
             if saw_usage:
                 return
             raise LLMError(f"Gemini response did not contain a candidate: {feedback}")
@@ -224,6 +239,10 @@ class GeminiClient:
                         provider_data=provider_data or None,
                     ),
                 )
+
+        finish_reason = candidate.get("finishReason")
+        if isinstance(finish_reason, str) and finish_reason:
+            yield LLMEvent(kind="finish", finish_reason=finish_reason)
 
     @staticmethod
     def _optional_int(value: object) -> int | None:

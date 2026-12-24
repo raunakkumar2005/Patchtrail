@@ -10,6 +10,7 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 from rich.spinner import Spinner
 from rich.tree import Tree
@@ -34,6 +35,17 @@ from agent_cli.ui.theme import ThemePalette
 from agent_cli.ui.widgets.plan import PlanWidget
 from agent_cli.ui.widgets.ranked_issues import RankedIssuesWidget
 from agent_cli.ui.widgets.repo_tree import RepositoryTreeWidget
+
+
+def _command_status(item: Mapping[str, object]) -> str:
+    status = str(item.get("status"))
+    if status == "failed":
+        return f"failed, exit {item.get('exit_code')}"
+    return f"skipped: {item.get('note')}" if status == "skipped" else status
+
+
+def _output_tail(item: Mapping[str, object], lines: int = 20) -> str:
+    return "\n".join(str(item.get("output", "")).splitlines()[-lines:])
 
 
 class ToolCallView:
@@ -217,12 +229,16 @@ class PlainEventRenderer:
         for item in payload.get("commands", []):
             if isinstance(item, dict):
                 print(
-                        f"- [{item.get('exit_code')}] "
-                        f"{item.get('category')}: {item.get('command')}",
-                        file=self.output,
+                    f"- [{_command_status(item)}] {item.get('command')}",
+                    file=self.output,
                 )
+                if item.get("status") == "failed":
+                    print(_output_tail(item), file=self.output)
         print("PR draft:", file=self.output)
         print(str(payload.get("pr_draft", "")), file=self.output)
+        print("Checklist:", file=self.output)
+        for entry in payload.get("checklist", []):
+            print(f"- {entry}", file=self.output)
 
     def show_ranked_issues(self, payload: dict[str, object] | None = None) -> None:
         if payload is None:
@@ -236,13 +252,15 @@ class PlainEventRenderer:
             if not isinstance(issue, dict):
                 continue
             score = issue.get("score", {})
-            claim_status = issue.get("claim_status", "unclaimed")
+            claim_status = issue.get("claim_status", "unknown")
             print(
                 f"{issue.get('number')}: {issue.get('title')} "
                 f"[{score.get('total') if isinstance(score, dict) else '-'}] "
                 f"{claim_status}",
                 file=self.output,
             )
+        if payload.get("notice"):
+            print(payload["notice"], file=self.error_output)
         if payload.get("from_cache"):
             print(
                 f"Showing cache; stale={payload.get('stale')}; "
@@ -430,7 +448,10 @@ class RichEventRenderer:
                 style="agent.accent",
             ),
         ]
-        if request.preview:
+        if request.preview and request.tool_name not in {"Write", "Edit"}:
+            # Not a diff: this is what the user is approving, so show all of it.
+            parts.append(Text(request.preview))
+        elif request.preview:
             preview_lines = request.preview.splitlines()
             if len(preview_lines) > 12:
                 marker = "…" if self.unicode else "..."
@@ -558,13 +579,21 @@ class RichEventRenderer:
         for item in payload.get("commands", []):
             if not isinstance(item, dict):
                 continue
-            exit_code = item.get("exit_code")
             table.add_row(
-                str(item.get("command")),
+                Text(str(item.get("command"))),
                 str(item.get("category")),
-                str(exit_code),
+                Text(_command_status(item)),
             )
         self.console.print(table)
+        for item in payload.get("commands", []):
+            if isinstance(item, dict) and item.get("status") == "failed":
+                self.console.print(
+                    Panel(
+                        Text(_output_tail(item)),
+                        title=Text(f"Failed: {item.get('command')}"),
+                        border_style="agent.error",
+                    )
+                )
         self.console.print(
             Panel(
                 Text(str(payload.get("commit_message", "")), style="agent.accent"),
@@ -581,6 +610,10 @@ class RichEventRenderer:
                 title="PR draft",
                 border_style="agent.accent",
             )
+        )
+        checklist = "\n".join(f"- {entry}" for entry in payload.get("checklist", []))
+        self.console.print(
+            Panel(Text(checklist), title="Checklist", border_style="agent.info")
         )
 
     def show_repo_map(self, payload: dict[str, object]) -> None:
@@ -622,8 +655,6 @@ class RichEventRenderer:
         self.console.print(tree)
 
     def show_history(self, payload: dict[str, object]) -> None:
-        from rich.table import Table
-
         table = Table(
             title=(
                 f"History hotspots | "
@@ -707,8 +738,6 @@ class RichEventRenderer:
         if payload is None:
             self.console.print(self.ranked_issues.render())
             return
-        from rich.table import Table
-
         table = Table(
             title=(
                 f"{payload.get('owner', '')}/{payload.get('repository', '')} "
@@ -752,10 +781,12 @@ class RichEventRenderer:
                     str(score.get("size", 0)),
                     str(score.get("maintainer", 0)),
                     str(score.get("freshness", 0)),
-                    str(issue.get("claim_status", "unclaimed")),
+                    str(issue.get("claim_status", "unknown")),
                     evidence_text or "-",
                 )
         self.console.print(table)
+        if payload.get("notice"):
+            self.console.print(Text(str(payload["notice"]), style="agent.warning"))
         cache_note = (
             f"Rate limit remaining: {payload.get('rate_limit_remaining')}; "
             f"reset: {payload.get('rate_limit_reset')}; "
@@ -779,8 +810,6 @@ class RichEventRenderer:
         )
 
     def show_sessions(self, project_root: str, sessions: list[SessionInfo]) -> None:
-        from rich.table import Table
-
         separator = "·" if self.unicode else "|"
         table = Table(title=f"Sessions {separator} {project_root}")
         table.add_column("ID", style="agent.accent")

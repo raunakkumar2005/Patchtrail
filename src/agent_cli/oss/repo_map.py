@@ -1,14 +1,17 @@
 import json
+import hashlib
 import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from agent_cli.oss.parsers import ParsedSymbol, parse_symbols
+from agent_cli.workspace import ensure_agent_directory
 
 
 EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx"}
 IGNORED = {".git", ".agent", ".venv", "node_modules", "dist", "build", "vendor"}
+SOURCE_FILE_LIMIT = 2_000
 
 
 RepoSymbol = ParsedSymbol
@@ -29,6 +32,8 @@ class RepoMap:
     modules: list[RepoModule]
     import_counts: dict[str, int]
     reading_order: list[str]
+    source_file_limit: int = SOURCE_FILE_LIMIT
+    files_not_indexed: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -38,6 +43,8 @@ class RepositoryMapper:
     def __init__(self, project_root: Path) -> None:
         self.project_root = project_root.resolve()
         self.cache_path = self.project_root / ".agent" / "repo-map.json"
+        self._hash_algorithm = self._object_hash_algorithm()
+        self.files_not_indexed = 0
 
     def map(self) -> RepoMap:
         old_cache = self._read_cache()
@@ -81,6 +88,7 @@ class RepositoryMapper:
             modules=modules,
             import_counts=dict(sorted(import_counts.items(), key=lambda item: (-item[1], item[0]))),
             reading_order=reading_order,
+            files_not_indexed=self.files_not_indexed,
         )
         self._write_cache(modules)
         return result
@@ -95,28 +103,39 @@ class RepositoryMapper:
             if any(part in IGNORED for part in path.relative_to(self.project_root).parts):
                 continue
             found.append(path)
-            if len(found) >= 2_000:
-                break
-        return found
+        found.sort(
+            key=lambda path: path.relative_to(self.project_root).as_posix()
+        )
+        self.files_not_indexed = max(0, len(found) - SOURCE_FILE_LIMIT)
+        return found[:SOURCE_FILE_LIMIT]
 
     def _blob_hash(self, relative: str) -> str:
         try:
+            content = (self.project_root / relative).read_bytes()
+        except OSError:
+            return "unknown"
+        header = f"blob {len(content)}\0".encode("ascii")
+        digest = hashlib.new(self._hash_algorithm)
+        digest.update(header)
+        digest.update(content)
+        return digest.hexdigest()
+
+    def _object_hash_algorithm(self) -> str:
+        try:
             result = subprocess.run(
-                ["git", "rev-parse", f"HEAD:{relative}"],
+                ["git", "rev-parse", "--show-object-format"],
                 cwd=self.project_root,
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5,
             )
-            return result.stdout.strip()
+            algorithm = result.stdout.strip()
+            if algorithm in hashlib.algorithms_available:
+                return algorithm
         except (OSError, subprocess.SubprocessError):
-            try:
-                return __import__("hashlib").sha1(
-                    (self.project_root / relative).read_bytes()
-                ).hexdigest()
-            except OSError:
-                return "unknown"
+            pass
+        return "sha1"
 
     def _parse(self, path: Path) -> tuple[list[RepoSymbol], list[str]]:
         return parse_symbols(path)
@@ -154,7 +173,7 @@ class RepositoryMapper:
 
     def _write_cache(self, modules: list[RepoModule]) -> None:
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_agent_directory(self.project_root)
             payload = {"modules": {item.path: asdict(item) for item in modules}}
             temporary = self.cache_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

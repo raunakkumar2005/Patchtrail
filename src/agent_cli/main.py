@@ -2,7 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
-from agent_cli.agent import CodingAgent
+from agent_cli.agent import DEFAULT_MAX_ITERATIONS, CodingAgent
 from agent_cli.gemini import GeminiClient
 from agent_cli.oss.contribution import ContributionAnalyzer
 from agent_cli.oss.tools import (
@@ -53,6 +53,12 @@ def main() -> None:
         type=float,
         default=0.8,
         help="Compact when estimated context exceeds this fraction of the budget.",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=DEFAULT_MAX_ITERATIONS,
+        help="Model calls allowed per turn before the agent stops (default: %(default)s).",
     )
     parser.add_argument(
         "--resume",
@@ -161,6 +167,7 @@ def main() -> None:
             project_root=project_root,
             tool_registry=registry,
             event_sink=ui,
+            max_iterations=args.max_iterations,
             context_window_tokens=args.context_window_tokens,
             compaction_threshold=args.compaction_threshold,
             system_prompt=system_prompt,
@@ -190,6 +197,7 @@ def main() -> None:
         ),
         confirm_external_send=ui.confirm_external_send,
         usage_callback=agent.record_external_usage,
+        is_cancelled=ui.is_cancelled,
     )
     register_summary_tool(registry, summary_pipeline)
     register_prep_tools(registry, project_root=project_root)

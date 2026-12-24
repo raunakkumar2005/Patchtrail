@@ -16,5 +16,23 @@ Prepared launch scope:
 - MIT licensing and a GitHub Actions CI matrix for Python 3.11-3.13 on Linux,
   macOS, and Windows.
 
+Reliability and safety fixes made before release:
+
+- Fixed `/oss plan` and `/oss pr-prep` hanging on their permission prompt, and
+  `/oss pr-prep` crashing when it displayed results.
+- `/oss plan` accepts issue numbers, `owner/repo#123`, URLs, and text containing
+  apostrophes, and returns to an existing issue branch.
+- `/oss pr-prep` shows its commands before approval, skips ones that rewrite files
+  or need CI-only values, and drafts text from real changes and results.
+- `/oss issues` searches by label with pagination and expires cached claims.
+- `Read` rules also apply to search and analysis tools, `ask` rules work on
+  read-only tools, and `OSSSummarize` now asks before sending source.
+- `Edit` and `Write` keep a file's line endings; `Write` creates folders.
+- Timeouts, Esc, and Ctrl+C stop whole process trees. `Grep` is time-limited and
+  `WebFetch` refuses internal addresses.
+- Cut-off or blocked Gemini replies are reported, dropped connections are retried,
+  and parallel tool results are sent together.
+- The per-turn limit is 50 model calls, set with `--max-iterations`.
+
 This entry describes the prepared source state. It does not mean a Git tag,
 package release, or GitHub release has been published.

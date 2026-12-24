@@ -536,7 +536,7 @@ class ContributionAnalyzer:
                         commands.append(value)
                     index += 1
 
-                for command in commands:
+                for command in self._join_continuations(commands):
                     for category in self._command_categories(command, step_name):
                         key = (self._relative(path), category, command)
                         found[key] = CICommand(
@@ -549,6 +549,19 @@ class ContributionAnalyzer:
             found.values(),
             key=lambda item: (item.path.casefold(), item.category, item.command),
         )
+
+    @staticmethod
+    def _join_continuations(lines: list[str]) -> list[str]:
+        joined: list[str] = []
+        continuing = False
+        for line in lines:
+            text = line.removesuffix("\\").rstrip()
+            if continuing:
+                joined[-1] = f"{joined[-1]} {text}"
+            else:
+                joined.append(text)
+            continuing = line.endswith("\\")
+        return joined
 
     @staticmethod
     def _unquote(value: str) -> str:
@@ -652,7 +665,7 @@ class ContributionAnalyzer:
                 cwd=self.project_root,
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5,
             )
             subjects = [

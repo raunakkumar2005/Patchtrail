@@ -9,8 +9,9 @@ from typing import Callable, Iterable
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 
-from agent_cli.llm import LLMClient, LLMError
+from agent_cli.llm import LLMCancelled, LLMClient, LLMError, stream_with_cancel
 from agent_cli.types import Message
+from agent_cli.workspace import ensure_agent_directory
 
 
 PROMPT_VERSION = "oss-summary-v1"
@@ -80,6 +81,7 @@ class SummaryPipeline:
         usage_callback: Callable[[int, int, int | None], None] | None = None,
         interval_seconds: float = 1.0,
         max_files: int = 500,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.llm = llm
         self.project_root = project_root.resolve()
@@ -88,10 +90,11 @@ class SummaryPipeline:
         self.is_private = is_private
         self.confirm_external_send = confirm_external_send
         self.usage_callback = usage_callback
+        self.is_cancelled = is_cancelled or (lambda: False)
         self.interval_seconds = max(0.0, interval_seconds)
         self.max_files = max(1, max_files)
         self.db_path = self.project_root / ".agent" / "summaries.sqlite3"
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_agent_directory(self.project_root)
         self._initialize_cache()
 
     def _initialize_cache(self) -> None:
@@ -136,6 +139,8 @@ class SummaryPipeline:
             TextColumn("{task.completed}/{task.total}"),
             console=self.console,
             transient=True,
+            # Rich cannot nest live displays; a model turn already owns one.
+            disable=bool(getattr(self.console, "_live_stack", None)),
         ) as progress:
             task = progress.add_task(
                 "Summarizing files",
@@ -143,6 +148,8 @@ class SummaryPipeline:
             )
             previous_request = 0.0
             for module in selected:
+                if self.is_cancelled():
+                    raise LLMCancelled("Summarization cancelled.")
                 elapsed = time.monotonic() - previous_request
                 if elapsed < self.interval_seconds:
                     time.sleep(self.interval_seconds - elapsed)
@@ -260,13 +267,17 @@ class SummaryPipeline:
             completion_tokens = 0
             total_tokens = None
             try:
-                for event in self.llm.stream(messages, []):
+                for event in stream_with_cancel(
+                    self.llm, messages, [], self.is_cancelled
+                ):
                     if event.kind == "text_delta":
                         text += event.text
                     elif event.kind == "usage" and event.usage is not None:
                         prompt_tokens = event.usage.prompt_tokens or 0
                         completion_tokens = event.usage.completion_tokens or 0
                         total_tokens = event.usage.total_tokens
+            except LLMCancelled:
+                raise
             except LLMError:
                 return None
             if self.usage_callback is not None:
@@ -276,7 +287,7 @@ class SummaryPipeline:
                     total_tokens,
                 )
             try:
-                payload = json.loads(text)
+                payload = self._parse_json_object(text)
             except json.JSONDecodeError:
                 if attempt == 0:
                     continue
@@ -287,6 +298,24 @@ class SummaryPipeline:
                 if attempt == 0:
                     continue
         return None
+
+    @staticmethod
+    def _parse_json_object(text: str) -> dict[str, object]:
+        normalized = text.strip()
+        if normalized.startswith("```"):
+            normalized = normalized.split("\n", 1)[-1]
+            if normalized.rstrip().endswith("```"):
+                normalized = normalized.rstrip()[:-3].rstrip()
+        try:
+            payload = json.loads(normalized)
+        except json.JSONDecodeError:
+            start = normalized.find("{")
+            if start < 0:
+                raise
+            payload, _ = json.JSONDecoder().raw_decode(normalized[start:])
+        if not isinstance(payload, dict):
+            raise json.JSONDecodeError("Expected a JSON object", normalized, 0)
+        return payload
 
     @staticmethod
     def _validate_file_payload(
@@ -301,7 +330,7 @@ class SummaryPipeline:
             "risks",
             "confidence",
         }
-        if set(payload) != required:
+        if not required.issubset(payload):
             return None
         if not isinstance(payload["summary"], str):
             return None
@@ -490,7 +519,7 @@ class SummaryPipeline:
             return None
         first_key = "key_modules" if key_modules else "key_files"
         required = {"summary", first_key, "dependencies", "risks", "confidence"}
-        if set(payload) != required:
+        if not required.issubset(payload):
             return None
         if not isinstance(payload["summary"], str):
             return None

@@ -1,5 +1,7 @@
 import json
 import subprocess
+import threading
+from contextlib import nullcontext
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,6 +185,8 @@ def test_rich_oss_slash_command_runs_registered_tool(
     console = Console(file=StringIO(), record=True, width=100, force_terminal=False)
     ui = object.__new__(RichTerminalUI)
     ui._agent = SimpleNamespace(tools=registry)
+    ui._cancel = threading.Event()
+    monkeypatch.setattr("agent_cli.ui.app._InterruptKeyWatcher", nullcontext)
     ui.console = console
     ui.renderer = RichEventRenderer(console, THEMES["dark"], unicode=False)
 

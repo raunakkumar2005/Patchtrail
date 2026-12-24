@@ -1,9 +1,11 @@
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
+import uuid
 from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
@@ -27,13 +29,16 @@ from agent_cli.events import (
     PermissionDecision,
     PermissionRequest,
     TurnFinished,
-    TurnStarted,
     UsageUpdate,
 )
 from agent_cli.llm import LLMError
 from agent_cli.oss.tools import ContributionToolError, run_oss_analyze
 from agent_cli.sessions import SessionInfo, SessionStoreError
-from agent_cli.ui.commands import HELP_MARKDOWN
+from agent_cli.ui.commands import (
+    HELP_MARKDOWN,
+    CommandUsageError,
+    parse_oss_command,
+)
 from agent_cli.ui.input import PlainInput, PromptInput
 from agent_cli.ui.renderer import PlainEventRenderer, RichEventRenderer
 from agent_cli.ui.theme import THEMES, ThemePalette, UIConfigStore
@@ -57,12 +62,15 @@ def _run_oss_tool(
     name: str,
     arguments: dict[str, object] | None = None,
 ) -> bool:
+    if name == "OSSAnalyze":
+        _show_oss_analysis(agent, renderer)
+        return True
     execution = agent.tools.execute_with_status(name, arguments or {})
     if execution.outcome != "success":
         renderer.handle(Error(f"{name} failed: {execution.result}"))
         return False
     try:
-        payload = json.loads(execution.result)
+        payload = json.loads(execution.complete)
     except json.JSONDecodeError as exc:
         renderer.handle(Error(f"{name} returned invalid JSON: {exc}"))
         return False
@@ -133,56 +141,13 @@ class PlainTerminalUI(EventSink):
             if not user_text.strip():
                 continue
             if user_text.strip().lower().startswith("/oss"):
-                parts = user_text.strip().split()
-                if len(parts) == 2 and parts[0].casefold() == "/oss" and parts[1].casefold() == "analyze":
-                    _show_oss_analysis(agent, self.renderer)
-                elif len(parts) == 2 and parts[0].casefold() == "/oss" and parts[1].casefold() == "map":
-                    _run_oss_tool(agent, self.renderer, "OSSMap")
-                elif len(parts) in {2, 3} and parts[0].casefold() == "/oss" and parts[1].casefold() == "history":
-                    arguments = {}
-                    if len(parts) == 3:
-                        try:
-                            arguments["sample_size"] = int(parts[2])
-                        except ValueError:
-                            self.emit(Error("Usage: /oss history [<count>]"))
-                            continue
-                    _run_oss_tool(agent, self.renderer, "OSSHistory", arguments)
-                elif len(parts) == 3 and parts[0].casefold() == "/oss" and parts[1].casefold() == "issues":
-                    if "/" not in parts[2]:
-                        self.emit(Error("Usage: /oss issues owner/repo"))
-                    else:
-                        owner, repository = parts[2].split("/", 1)
-                        _run_oss_tool(
-                            agent,
-                            self.renderer,
-                            "OSSIssues",
-                            {"owner": owner, "repository": repository},
-                        )
-                elif len(parts) in {2, 3} and parts[0].casefold() == "/oss" and parts[1].casefold() == "summarize":
-                    arguments = {}
-                    if len(parts) == 3:
-                        try:
-                            arguments["max_files"] = int(parts[2])
-                        except ValueError:
-                            self.emit(Error("Usage: /oss summarize [<count>]"))
-                            continue
-                    _run_oss_tool(agent, self.renderer, "OSSSummarize", arguments)
-                elif len(parts) >= 3 and parts[0].casefold() == "/oss" and parts[1].casefold() == "plan":
-                    _run_oss_tool(
-                        agent,
-                        self.renderer,
-                        "OSSPlan",
-                        {"issue": " ".join(parts[2:])},
-                    )
-                elif len(parts) == 2 and parts[0].casefold() == "/oss" and parts[1].casefold() == "pr-prep":
-                    _run_oss_tool(agent, self.renderer, "OSSPRPrep")
-                else:
-                    self.emit(
-                        Error(
-                            "Usage: /oss analyze | map | history [count] | "
-                            "issues owner/repo | plan <issue> | pr-prep"
-                        )
-                    )
+                try:
+                    name, arguments = parse_oss_command(user_text)
+                    _run_oss_tool(agent, self.renderer, name, arguments)
+                except CommandUsageError as exc:
+                    self.emit(Error(str(exc)))
+                except KeyboardInterrupt:
+                    self.emit(Error("Command interrupted by Ctrl+C."))
                 continue
             try:
                 agent.run_turn(user_text)
@@ -264,14 +229,14 @@ class RichTerminalUI(EventSink):
         return self._cancel.is_set()
 
     def confirm_external_send(self) -> bool:
-        try:
-            answer = self.console.input(
-                "[agent.warning]Send repository code to the model provider "
-                "for summarization? [y/n]: [/agent.warning]"
+        decision = self.request_permission(
+            PermissionRequest(
+                request_id=str(uuid.uuid4()),
+                tool_name="Private repository",
+                resource="send source code to the model provider for summarization",
             )
-        except (EOFError, KeyboardInterrupt):
-            return False
-        return answer.strip().casefold() in {"y", "yes"}
+        )
+        return decision.choice != "deny"
 
     @property
     def permission_pending(self) -> bool:
@@ -343,13 +308,14 @@ class RichTerminalUI(EventSink):
         self.renderer.show_goodbye()
 
     def _run_command(self, command_text: str) -> bool:
-        import shlex
-
+        if command_text.split(maxsplit=1)[0].casefold() == "/oss":
+            self._oss_command(command_text)
+            return False
         try:
             parts = shlex.split(command_text)
-        except ValueError as exc:
-            self.console.print(f"[agent.error]Invalid command: {exc}[/agent.error]")
-            return False
+        except ValueError:
+            # An apostrophe in ordinary text is not a quoting mistake.
+            parts = command_text.split()
         if not parts:
             return False
         command, *args = parts
@@ -372,90 +338,33 @@ class RichTerminalUI(EventSink):
             self.renderer.show_ranked_issues()
         elif command == "/theme":
             self._theme_command(args)
-        elif command == "/oss":
-            self._oss_command(args)
         else:
             self.console.print(
                 f"[agent.error]Unknown command {command!r}; use /help.[/agent.error]"
             )
         return False
 
-    def _oss_command(self, args: list[str]) -> None:
+    def _oss_command(self, command_text: str) -> None:
         if self._agent is None:
             self.console.print(
                 "[agent.error]OSS tools are not available in this session.[/agent.error]"
             )
             return
-        if args == ["analyze"]:
-            _show_oss_analysis(self._agent, self.renderer)
+        try:
+            name, arguments = parse_oss_command(command_text)
+        except CommandUsageError as exc:
+            self.console.print(Text(str(exc), style="agent.warning"))
             return
-        if args == ["map"]:
-            _run_oss_tool(self._agent, self.renderer, "OSSMap")
-            return
-        if len(args) in {1, 2} and args[0] == "history":
-            arguments = {}
-            if len(args) == 2:
-                try:
-                    arguments["sample_size"] = int(args[1])
-                except ValueError:
-                    self.console.print(
-                        "[agent.warning]Usage: /oss history [<count>][/agent.warning]"
-                    )
-                    return
-            _run_oss_tool(
-                self._agent,
-                self.renderer,
-                "OSSHistory",
-                arguments,
-            )
-            return
-        if len(args) == 2 and args[0] == "issues" and "/" in args[1]:
-            owner, repository = args[1].split("/", 1)
-            _run_oss_tool(
-                self._agent,
-                self.renderer,
-                "OSSIssues",
-                {"owner": owner, "repository": repository},
-            )
-            return
-        if len(args) in {1, 2} and args[0] == "summarize":
-            arguments = {}
-            if len(args) == 2:
-                try:
-                    arguments["max_files"] = int(args[1])
-                except ValueError:
-                    self.console.print(
-                        "[agent.warning]Usage: /oss summarize [<count>][/agent.warning]"
-                    )
-                    return
-            _run_oss_tool(
-                self._agent,
-                self.renderer,
-                "OSSSummarize",
-                arguments,
-            )
-            return
-        if len(args) >= 2 and args[0] == "plan":
-            _run_oss_tool(
-                self._agent,
-                self.renderer,
-                "OSSPlan",
-                {"issue": " ".join(args[1:])},
-            )
-            return
-        if args == ["pr-prep"]:
-            _run_oss_tool(
-                self._agent,
-                self.renderer,
-                "OSSPRPrep",
-            )
-            return
-        if args:
-            self.console.print(
-                "[agent.warning]Usage: /oss analyze | map | history [count] "
-                "| issues owner/repo | plan <issue> | pr-prep[/agent.warning]"
-            )
-            return
+        self._cancel.clear()
+        try:
+            # The watcher is what answers permission prompts and handles Esc.
+            with _InterruptKeyWatcher(self):
+                _run_oss_tool(self._agent, self.renderer, name, arguments)
+        except KeyboardInterrupt:
+            self.cancel_turn()
+            self.emit(Error("Command interrupted by Ctrl+C."))
+        except RuntimeError as exc:
+            self.emit(Error(f"Terminal input watcher failed: {exc}"))
 
     def _plan_command(self, args: list[str]) -> None:
         if not args or args[0] == "list":
@@ -561,7 +470,7 @@ class RichTerminalUI(EventSink):
                 cwd=project_root,
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=1.5,
             )
         except (OSError, subprocess.SubprocessError):
