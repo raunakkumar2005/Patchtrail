@@ -1,17 +1,23 @@
 import json
+import hashlib
 import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from agent_cli.oss.parsers import ParsedSymbol, parse_symbols
+from agent_cli.workspace import ensure_agent_directory, project_files
 
 
 EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx"}
-IGNORED = {".git", ".agent", ".venv", "node_modules", "dist", "build", "vendor"}
+SOURCE_FILE_LIMIT = 2_000
 
 
 RepoSymbol = ParsedSymbol
+
+SIDE_FOLDERS = {
+    "benchmarks", "demo", "docs", "example", "examples", "scripts", "test", "tests",
+}
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,8 @@ class RepoMap:
     modules: list[RepoModule]
     import_counts: dict[str, int]
     reading_order: list[str]
+    source_file_limit: int = SOURCE_FILE_LIMIT
+    files_not_indexed: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -38,6 +46,8 @@ class RepositoryMapper:
     def __init__(self, project_root: Path) -> None:
         self.project_root = project_root.resolve()
         self.cache_path = self.project_root / ".agent" / "repo-map.json"
+        self._hash_algorithm = self._object_hash_algorithm()
+        self.files_not_indexed = 0
 
     def map(self) -> RepoMap:
         old_cache = self._read_cache()
@@ -81,42 +91,47 @@ class RepositoryMapper:
             modules=modules,
             import_counts=dict(sorted(import_counts.items(), key=lambda item: (-item[1], item[0]))),
             reading_order=reading_order,
+            files_not_indexed=self.files_not_indexed,
         )
         self._write_cache(modules)
         return result
 
     def _source_files(self) -> list[Path]:
-        found: list[Path] = []
-        for path in self.project_root.rglob("*"):
-            if not path.is_file() or path.is_symlink():
-                continue
-            if path.suffix.lower() not in EXTENSIONS:
-                continue
-            if any(part in IGNORED for part in path.relative_to(self.project_root).parts):
-                continue
-            found.append(path)
-            if len(found) >= 2_000:
-                break
-        return found
+        found = [
+            self.project_root / name
+            for name in project_files(self.project_root)
+            if Path(name).suffix.lower() in EXTENSIONS
+        ]
+        self.files_not_indexed = max(0, len(found) - SOURCE_FILE_LIMIT)
+        return found[:SOURCE_FILE_LIMIT]
 
     def _blob_hash(self, relative: str) -> str:
         try:
+            content = (self.project_root / relative).read_bytes()
+        except OSError:
+            return "unknown"
+        header = f"blob {len(content)}\0".encode("ascii")
+        digest = hashlib.new(self._hash_algorithm)
+        digest.update(header)
+        digest.update(content)
+        return digest.hexdigest()
+
+    def _object_hash_algorithm(self) -> str:
+        try:
             result = subprocess.run(
-                ["git", "rev-parse", f"HEAD:{relative}"],
+                ["git", "rev-parse", "--show-object-format"],
                 cwd=self.project_root,
                 check=True,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5,
             )
-            return result.stdout.strip()
+            algorithm = result.stdout.strip()
+            if algorithm in hashlib.algorithms_available:
+                return algorithm
         except (OSError, subprocess.SubprocessError):
-            try:
-                return __import__("hashlib").sha1(
-                    (self.project_root / relative).read_bytes()
-                ).hexdigest()
-            except OSError:
-                return "unknown"
+            pass
+        return "sha1"
 
     def _parse(self, path: Path) -> tuple[list[RepoSymbol], list[str]]:
         return parse_symbols(path)
@@ -130,6 +145,14 @@ class RepositoryMapper:
         )
 
     def _reading_order(self, modules: list[RepoModule]) -> list[str]:
+        # Examples and tests are full of small scripts that look like entry points.
+        side = [item for item in modules if SIDE_FOLDERS & set(item.path.split("/")[:-1])]
+        side_paths = {item.path for item in side}
+        main = [item for item in modules if item.path not in side_paths]
+        return (self._entries_first(main) + self._entries_first(side))[:50]
+
+    @staticmethod
+    def _entries_first(modules: list[RepoModule]) -> list[str]:
         entries = [item.path for item in modules if item.entry_point]
         if not entries:
             root = [
@@ -139,7 +162,7 @@ class RepositoryMapper:
             ]
             entries = root[:3]
         remaining = [item.path for item in modules if item.path not in entries]
-        return (entries + sorted(remaining))[:50]
+        return entries + sorted(remaining)
 
     def _read_cache(self) -> dict[str, object]:
         try:
@@ -154,7 +177,7 @@ class RepositoryMapper:
 
     def _write_cache(self, modules: list[RepoModule]) -> None:
         try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            ensure_agent_directory(self.project_root)
             payload = {"modules": {item.path: asdict(item) for item in modules}}
             temporary = self.cache_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

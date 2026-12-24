@@ -1,10 +1,11 @@
-import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 from agent_cli.oss.prep import OSSPreparation
 from agent_cli.oss.tools import register_prep_tools
 from agent_cli.permissions import PermissionManager
+from agent_cli.process import ProcessResult
 from agent_cli.tools import ToolRegistry
 
 
@@ -27,8 +28,12 @@ def test_plan_finds_relevant_files_and_creates_local_branch(
             return SimpleNamespace(stdout="", stderr="", returncode=0)
         if command[:2] == ["git", "rev-parse"]:
             return SimpleNamespace(stdout="abc123\n", stderr="", returncode=0)
+        if command[:2] == ["git", "log"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
         if command[:2] == ["git", "switch"]:
             return SimpleNamespace(stdout="", stderr="", returncode=0)
+        if command[:2] == ["git", "ls-files"]:
+            raise OSError("not a repository")
         raise AssertionError(f"Unexpected command: {command}")
 
     monkeypatch.setattr("agent_cli.oss.prep.subprocess.run", fake_run)
@@ -42,6 +47,21 @@ def test_plan_finds_relevant_files_and_creates_local_branch(
     assert draft.relevant_files[0].path == "src/parser.py"
     assert draft.reproduction
     assert draft.test_strategy
+
+
+def test_plan_limits_candidate_metadata_to_ten_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    for index in range(15):
+        relative = f"src/module_{index}.py"
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def decompression_handler(): pass\n", encoding="utf-8")
+    monkeypatch.setattr(OSSPreparation, "_create_branch", lambda *_args: None)
+
+    draft = OSSPreparation(tmp_path).plan("decompression handler issue")
+
+    assert len(draft.relevant_files) == 10
 
 
 def test_pr_prep_runs_only_checklist_commands_and_drafts_text(
@@ -68,15 +88,14 @@ def test_pr_prep_runs_only_checklist_commands_and_drafts_text(
             return SimpleNamespace(stdout="oss/test\n", stderr="", returncode=0)
         if command[:3] == ["git", "log", "-n"]:
             return SimpleNamespace(stdout="fix: close sample issue\n", stderr="", returncode=0)
-        if command[0].endswith("bash.exe") or command[0] == "bash":
-            return SimpleNamespace(
-                stdout="1 passed",
-                stderr="",
-                returncode=0,
-            )
-        raise AssertionError(f"Unexpected command: {command}")
+        assert command[0] == "git", f"Unexpected command: {command}"
+        return SimpleNamespace(stdout="", stderr="", returncode=0)
 
     monkeypatch.setattr("agent_cli.oss.prep.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "agent_cli.oss.prep.run_process",
+        lambda command, **kwargs: ProcessResult(0, "1 passed", ""),
+    )
     monkeypatch.setattr(
         "agent_cli.oss.prep.OSSPreparation._find_bash",
         lambda *_args: "bash",
@@ -91,6 +110,32 @@ def test_pr_prep_runs_only_checklist_commands_and_drafts_text(
     assert draft.commands[0].command == "pytest -q"
     assert "## Summary" in draft.pr_draft
     assert "No push" in " ".join(draft.checklist)
+
+
+def test_find_bash_skips_windows_system32_wsl_shim(
+    tmp_path: Path, monkeypatch
+) -> None:
+    if os.name != "nt":
+        return
+    windows = tmp_path / "Windows"
+    wsl_bash = windows / "System32" / "bash.exe"
+    git_bash = tmp_path / "Git" / "bin" / "bash.exe"
+    git_command = tmp_path / "Git" / "cmd" / "git.exe"
+    for path in (wsl_bash, git_bash, git_command):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    monkeypatch.setenv("SystemRoot", str(windows))
+
+    def fake_which(name: str) -> str | None:
+        if name == "bash":
+            return str(wsl_bash)
+        if name == "git":
+            return str(git_command)
+        return None
+
+    monkeypatch.setattr("agent_cli.oss.prep.shutil.which", fake_which)
+
+    assert OSSPreparation._find_bash() == str(git_bash.resolve())
 
 
 def test_prep_tools_are_registered_and_permission_checked(

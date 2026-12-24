@@ -13,3 +13,5 @@ dist/
 .env
 .env.*
 !.env.example
+# Benchmark cases and raw results; benchmarks.md has the summary.
+benchmarks/

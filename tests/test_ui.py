@@ -2,8 +2,12 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+from prompt_toolkit.application import create_app_session
 from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.document import Document
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from agent_cli.events import (
@@ -14,7 +18,9 @@ from agent_cli.events import (
     ToolCallStarted,
     TurnFinished,
     TurnStarted,
+    UsageUpdate,
 )
+from agent_cli.main import main
 from agent_cli.permissions import PermissionManager
 from agent_cli.tools import ToolRegistry
 from agent_cli.ui.app import (
@@ -22,7 +28,7 @@ from agent_cli.ui.app import (
     _InterruptKeyWatcher,
     create_terminal_ui,
 )
-from agent_cli.ui.input import command_completer
+from agent_cli.ui.input import CommandCompleter, PromptInput
 from agent_cli.ui.renderer import PlainEventRenderer, RichEventRenderer
 from agent_cli.ui.theme import THEMES, UIConfigStore
 
@@ -96,10 +102,11 @@ def test_rich_renderer_records_markdown_tools_and_permission_panel() -> None:
 
     assert "Hello" in rendered
     assert "Read" in rendered
-    assert "... +1 lines" in rendered
-    assert "allow once" in rendered
-    assert "... 8 diff lines omitted" in rendered
-    assert rendered.index("allow once") < rendered.index("diff lines omitted")
+    assert "5 lines | /expand call-1" in rendered
+    assert rendered.index("Hello") < rendered.index("Read README.md")
+    assert "Write: output.txt" in rendered
+    assert "+line 0" in rendered and "+line 19" in rendered
+    assert "Working" not in rendered and "Thinking" not in rendered
     renderer.set_theme(THEMES["light"])
     renderer.set_theme(THEMES["dark"])
 
@@ -133,7 +140,7 @@ def test_each_theme_builds_render_and_prompt_styles() -> None:
 
 def test_command_completer_includes_slash_in_matching_word() -> None:
     completions = list(
-        command_completer().get_completions(
+        CommandCompleter().get_completions(
             Document("/h"),
             CompleteEvent(),
         )
@@ -171,3 +178,117 @@ def test_interrupt_watcher_closes_input_without_context_manager(
 
     assert prompt_input.closed
     assert watcher.failure is None
+
+
+def rich_renderer(width: int = 80, **options) -> tuple[RichEventRenderer, Console]:
+    console = Console(file=StringIO(), record=True, width=width, force_terminal=False)
+    return RichEventRenderer(console, THEMES["dark"], unicode=False, **options), console
+
+
+def test_turn_output_keeps_the_order_things_happened() -> None:
+    renderer, console = rich_renderer()
+    renderer.handle(TurnStarted("demo"))
+    renderer.handle(TextDelta("First I look."))
+    renderer.handle(ToolCallStarted("1-1", "Read", {"path": "a.py"}))
+    renderer.handle(ToolCallFinished("1-1", "Read", "one\ntwo", "success"))
+    renderer.handle(TextDelta("Then I explain."))
+    renderer.handle(UsageUpdate(500, 1_000_000, 1200, 1000, 200))
+    renderer.handle(TurnFinished("complete"))
+    text = console.export_text()
+
+    order = ["First I look.", "Read a.py", "Then I explain.", "1,200 tokens"]
+    assert [text.index(item) for item in order] == sorted(map(text.index, order))
+    assert "<1% of context used" in text
+
+
+def test_denied_and_failed_tools_say_what_happened(tmp_path: Path) -> None:
+    renderer, console = rich_renderer(project_root=tmp_path)
+    renderer.handle(TurnStarted("demo"))
+    renderer.handle(
+        PermissionRequest("p", "Write", str(tmp_path / "notes.txt"), "--- a\n+++ b\n+hi")
+    )
+    renderer.handle(ToolCallFinished("1-1", "Write", "Denied by user: x", "denied"))
+    output = "exit code: 1\n" + "\n".join(f"row {n}" for n in range(30))
+    renderer.handle(ToolCallFinished("1-2", "Bash", output, "error"))
+    renderer.handle(TurnFinished("complete"))
+    text = console.export_text()
+
+    assert "Write: notes.txt" in text and str(tmp_path) not in text
+    assert "You did not allow this." in text
+    assert "row 29" in text and "row 2\n" not in text
+
+
+def test_long_approvals_are_marked_when_shortened() -> None:
+    renderer, console = rich_renderer()
+    diff = "\n".join(f"+line {number}" for number in range(230))
+    renderer.handle(PermissionRequest("p", "Write", "a.txt", diff))
+    text = console.export_text()
+
+    assert "+line 199" in text and "30 more diff lines not shown" in text
+    assert "allow once" in text
+
+
+def test_issues_can_be_shown_again() -> None:
+    renderer, console = rich_renderer()
+    renderer.show_ranked_issues()
+    assert "Run /oss issues" in console.export_text()
+    payload = {
+        "owner": "o", "repository": "r", "rate_limit_remaining": 4999,
+        "issues": [{
+            "number": 7, "title": "Fix [it] " + "in a long title " * 9, "score": {"total": 61},
+            "claim_status": "open_pr", "url": "https://github.com/o/r/issues/7",
+            "claim_evidence": [{"kind": "cross_referenced_pr_open", "number": 9,
+                                "url": "https://github.com/o/r/pull/9"}],
+        }],
+    }
+    renderer.show_ranked_issues(payload)
+    console.export_text()
+    renderer.show_ranked_issues()
+    text = console.export_text()
+
+    for expected in ("#7", "Fix [it]", "61", "open PR #9", "/oss plan o/r#7", "4,999"):
+        assert expected in text
+    row = next(line for line in text.splitlines() if "Fix [it]" in line)
+    assert "#7" in row and "61" in row and "open PR #9" in row
+
+    # The same number in a fork must not look like a local pull request.
+    payload["issues"][0]["claim_evidence"][0]["url"] = "https://github.com/x/r/pull/9"
+    renderer.show_ranked_issues(payload)
+    text = console.export_text()
+    assert "PR in another repo" in text and "#9" not in text
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ("/oss p", ["plan ", "pr-prep"]), ("/theme l", ["light"]), ("/o", ["/oss "]),
+        ("read /h", []), ("hello", []), ("/oss plan fix", []),
+    ],
+)
+def test_completion_covers_subcommands_only_in_commands(typed, expected) -> None:
+    found = CommandCompleter().get_completions(Document(typed), CompleteEvent())
+    assert [item.text for item in found] == expected
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [("hello\r", "hello"), ("one\ntwo\r", "one\ntwo"), ("one\x1b\rtwo\r", "one\ntwo")],
+)
+def test_enter_sends_and_other_keys_add_lines(tmp_path: Path, keys, expected) -> None:
+    with create_pipe_input() as pipe, create_app_session(pipe, DummyOutput()):
+        prompt = PromptInput(
+            tmp_path / "history", bottom_toolbar=lambda: "",
+            prompt_style=THEMES["dark"].prompt_style(),
+        )
+        pipe.send_text(keys)
+        assert prompt.read_user_message() == expected
+
+
+def test_missing_key_explains_the_fix(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr("sys.argv", ["patchtrail", "--project-root", str(tmp_path)])
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 2
+    message = capsys.readouterr().err
+    assert "aistudio.google.com" in message and "usage:" not in message

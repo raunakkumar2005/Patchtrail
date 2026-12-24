@@ -1,21 +1,53 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from prompt_toolkit.completion import WordCompleter
+from prompt_toolkit.completion import CompleteEvent, Completer, Completion
+from prompt_toolkit.document import Document
 from prompt_toolkit.formatted_text import AnyFormattedText
 from prompt_toolkit.styles import BaseStyle
 
 from agent_cli.events import PermissionDecision
-from agent_cli.ui.commands import COMMAND_META
+from agent_cli.ui.commands import COMMAND_META, SUBCOMMAND_META
 
 
-def command_completer() -> WordCompleter:
-    return WordCompleter(
-        list(COMMAND_META),
-        meta_dict=COMMAND_META,
-        ignore_case=True,
-        WORD=True,
-    )
+class CommandCompleter(Completer):
+    """Complete slash commands and their first argument, and nothing else."""
+
+    def get_completions(
+        self, document: Document, complete_event: CompleteEvent
+    ) -> Iterable[Completion]:
+        text = document.text_before_cursor
+        if not text.startswith("/") or "\n" in text:
+            return
+        command, space, argument = text.partition(" ")
+        if space:
+            typed, options = argument, SUBCOMMAND_META.get(command.casefold(), {})
+        else:
+            typed = command
+            options = {
+                name + (" " if name in SUBCOMMAND_META else ""): description
+                for name, description in COMMAND_META.items()
+            }
+        for option, description in options.items():
+            if option.startswith(typed.casefold()) and option != typed:
+                yield Completion(
+                    option,
+                    start_position=-len(typed),
+                    display=option.strip(),
+                    display_meta=description,
+                )
+
+
+def accept_line(buffer) -> bool:
+    """Handle Enter. Return whether the line is ready to send."""
+    state = buffer.complete_state
+    if state is not None and state.current_completion is not None:
+        needs_more = state.current_completion.text.endswith(" ")
+        buffer.complete_state = None
+        if needs_more:
+            buffer.start_completion(select_first=False)
+            return False
+    return True
 
 
 class PlainInput:
@@ -49,25 +81,33 @@ class PromptInput:
         prompt_style: BaseStyle,
     ) -> None:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.enums import DEFAULT_BUFFER
+        from prompt_toolkit.filters import has_focus
         from prompt_toolkit.history import FileHistory
         from prompt_toolkit.key_binding import KeyBindings
 
         history_path.parent.mkdir(parents=True, exist_ok=True)
         bindings = KeyBindings()
 
-        @bindings.add("escape", "enter")
-        def submit_multiline(event) -> None:
-            event.current_buffer.validate_and_handle()
+        # The filter leaves Enter alone while searching history with Ctrl+R.
+        @bindings.add("enter", filter=has_focus(DEFAULT_BUFFER))
+        def submit(event) -> None:
+            if accept_line(event.current_buffer):
+                event.current_buffer.validate_and_handle()
+
+        @bindings.add("c-j", filter=has_focus(DEFAULT_BUFFER))
+        @bindings.add("escape", "enter", filter=has_focus(DEFAULT_BUFFER))
+        def add_line(event) -> None:
+            event.current_buffer.insert_text("\n")
 
         self._session = PromptSession(
             multiline=True,
             wrap_lines=True,
             history=FileHistory(str(history_path)),
-            completer=command_completer(),
+            completer=CommandCompleter(),
             complete_while_typing=True,
-            prompt_continuation=lambda width, line_number, is_soft_wrap: " " * min(
-                width, 4
-            ),
+            prompt_continuation=lambda width, _line, _wrapped: " " * width,
+            reserve_space_for_menu=len(COMMAND_META) + 1,
             key_bindings=bindings,
             style=prompt_style,
         )

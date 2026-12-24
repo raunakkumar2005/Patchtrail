@@ -2,7 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
-from agent_cli.agent import CodingAgent
+from agent_cli.agent import DEFAULT_MAX_ITERATIONS, CodingAgent
 from agent_cli.gemini import GeminiClient
 from agent_cli.oss.contribution import ContributionAnalyzer
 from agent_cli.oss.tools import (
@@ -19,6 +19,16 @@ from agent_cli.tools import ToolRegistry
 from agent_cli.types import Message
 from agent_cli.ui.app import PlainTerminalUI, create_terminal_ui
 from agent_cli.ui.theme import THEMES, UIConfigStore
+
+API_KEY_HELP = """
+1. Create a free key: https://aistudio.google.com/app/apikey
+2. Set it in this terminal:
+     PowerShell:   $env:GEMINI_API_KEY = "your-key"
+     macOS/Linux:  export GEMINI_API_KEY="your-key"
+3. Run patchtrail again.
+
+To keep the key out of your shell history, see "Quick start" in the README.
+"""
 
 
 def main() -> None:
@@ -53,6 +63,12 @@ def main() -> None:
         type=float,
         default=0.8,
         help="Compact when estimated context exceeds this fraction of the budget.",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=DEFAULT_MAX_ITERATIONS,
+        help="Model calls allowed per turn before the agent stops (default: %(default)s).",
     )
     parser.add_argument(
         "--resume",
@@ -109,7 +125,8 @@ def main() -> None:
     try:
         llm = GeminiClient.from_environment(debug=args.debug_http)
     except ValueError as exc:
-        parser.error(str(exc))
+        # Usually a first run, so explain the fix instead of printing usage.
+        parser.exit(2, f"{exc}\n{API_KEY_HELP}")
 
     config_store = UIConfigStore()
     try:
@@ -122,7 +139,7 @@ def main() -> None:
             project_root,
             os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
             palette,
-            permission_mode="custom rules" if args.permissions else "ask/auto-read",
+            permission_mode="custom permissions" if args.permissions else "",
             config_store=config_store,
         )
     except (OSError, ValueError) as exc:
@@ -161,6 +178,7 @@ def main() -> None:
             project_root=project_root,
             tool_registry=registry,
             event_sink=ui,
+            max_iterations=args.max_iterations,
             context_window_tokens=args.context_window_tokens,
             compaction_threshold=args.compaction_threshold,
             system_prompt=system_prompt,
@@ -190,6 +208,8 @@ def main() -> None:
         ),
         confirm_external_send=ui.confirm_external_send,
         usage_callback=agent.record_external_usage,
+        is_cancelled=ui.is_cancelled,
+        on_progress=getattr(ui, "show_progress", None),
     )
     register_summary_tool(registry, summary_pipeline)
     register_prep_tools(registry, project_root=project_root)

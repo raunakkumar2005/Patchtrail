@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from agent_cli.types import Message, Role, ToolCall
+from agent_cli.workspace import ensure_agent_directory
 
 
 class SessionStoreError(RuntimeError):
@@ -45,6 +46,7 @@ class SessionStore:
     def save(self, session_id: str, messages: list[Message]) -> None:
         path = self._session_path(session_id)
         try:
+            ensure_agent_directory(self.project_root)
             path.parent.mkdir(parents=True, exist_ok=True)
             lines = [
                 json.dumps(self._message_to_json(message), ensure_ascii=False)

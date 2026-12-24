@@ -25,6 +25,8 @@ class ThemePalette:
     prompt_muted: str
     prompt_accent: str
     prompt_info: str
+    prompt_menu: str = "bg:#262626 #d0d0d0"
+    prompt_menu_current: str = "bg:#005f87 #ffffff bold"
 
     def rich_theme(self) -> Theme:
         return Theme(
@@ -42,13 +44,17 @@ class ThemePalette:
     def prompt_style(self) -> PromptStyle:
         return PromptStyle.from_dict(
             {
-                "bottom-toolbar": self.prompt_muted,
-                "bottom-toolbar.context-good": self.prompt_success,
+                # The defaults swap text and background, which hid the text.
+                "bottom-toolbar": f"noreverse {self.prompt_muted}",
                 "bottom-toolbar.context-warning": self.prompt_warning,
                 "bottom-toolbar.context-critical": self.prompt_error,
-                "completion-menu.completion": self.prompt_muted,
-                "completion-menu.completion.current": self.prompt_accent,
-                "completion-menu.meta": self.prompt_info,
+                "completion-menu": self.prompt_menu,
+                "completion-menu.completion": self.prompt_menu,
+                "completion-menu.completion.current": (
+                    f"noreverse {self.prompt_menu_current}"
+                ),
+                "completion-menu.meta.completion": self.prompt_menu,
+                "completion-menu.meta.completion.current": self.prompt_menu_current,
                 "prompt": self.prompt_accent,
             }
         )
@@ -62,7 +68,7 @@ THEMES: dict[str, ThemePalette] = {
         "yellow",
         "dim",
         "bright_cyan",
-        "blue",
+        "cyan",
         "bright_yellow",
         "monokai",
         "#55cc77",
@@ -88,6 +94,8 @@ THEMES: dict[str, ThemePalette] = {
         "#666666",
         "#174ea6",
         "#185abc",
+        "bg:#e8e8e8 #222222",
+        "bg:#174ea6 #ffffff bold",
     ),
     "high-contrast": ThemePalette(
         "high-contrast",
@@ -105,6 +113,8 @@ THEMES: dict[str, ThemePalette] = {
         "#ffffff",
         "bold fg:#000000 bg:#00ffff",
         "bold fg:#ffffff bg:#0033aa",
+        "bg:#000000 #ffffff",
+        "bg:#ffff00 #000000 bold",
     ),
     "colorblind-safe": ThemePalette(
         "colorblind-safe",

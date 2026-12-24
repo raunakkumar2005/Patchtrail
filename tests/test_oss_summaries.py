@@ -49,6 +49,15 @@ class SummaryLLM:
                 "risks": [],
                 "confidence": "medium",
             }
+            yield LLMEvent(
+                kind="text_delta",
+                text="```json\n" + json.dumps(payload) + "\n```",
+            )
+            yield LLMEvent(
+                kind="usage",
+                usage=Usage(prompt_tokens=30, completion_tokens=10, total_tokens=40),
+            )
+            return
         else:
             payload = {
                 "summary": "A small Python application.",
@@ -100,6 +109,7 @@ def test_summary_pipeline_retries_invalid_json_and_caches_by_blob_and_model(
 
     assert result.files[0].summary == "Loads a sample runner."
     assert cached_result.files[0].summary == "Loads a sample runner."
+    assert result.directories[0].summary == "Contains application entry code."
     assert result.repository.summary == "A small Python application."
     assert llm.requests
     assert all(not tools for _, tools in llm.requests)
