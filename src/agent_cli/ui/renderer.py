@@ -136,6 +136,9 @@ class PlainEventRenderer:
         print(f"{label}...", file=self.error_output, flush=True)
         yield
 
+    def show_message(self, message: str) -> None:
+        print(message, file=self.output, flush=True)
+
     def show_welcome(self, session_id: str) -> None:
         print(
             f"Patchtrail | session {session_id} "
@@ -889,6 +892,8 @@ class RichEventRenderer:
         notes = ["Saved results."] if payload.get("from_cache") else []
         if remaining is not None:
             notes.append(f"{remaining:,} GitHub requests left.")
+            if remaining < 30:
+                notes.append("They renew within an hour. Set GITHUB_TOKEN for a higher limit.")
         if notes:
             self.show_message(" ".join(notes))
 
@@ -920,7 +925,13 @@ class RichEventRenderer:
         return Text("not checked", "agent.muted")
 
     def show_welcome(
-        self, session_id: str, model: str, *, branch: str = "", resumed: int = 0
+        self,
+        session_id: str,
+        model: str,
+        *,
+        branch: str = "",
+        resumed: int = 0,
+        has_key: bool = True,
     ) -> None:
         place = [self.project_root.name] if self.project_root else []
         details = f" {self._dot} ".join([*place, *([branch] if branch else []), model])
@@ -931,7 +942,10 @@ class RichEventRenderer:
         if resumed:
             self.show_message(f"Continuing session {session_id} ({resumed} messages).")
         self.console.print()
-        self.console.print(Text("Ask a question about this project, or try:"))
+        if has_key:
+            self.console.print(Text("Ask a question about this project, or try:"))
+        else:
+            self.console.print(Text("These work right away:"))
         grid = Table.grid(padding=(0, 3))
         for command, purpose in (
             ("/oss issues owner/repo", "find beginner-friendly issues"),
@@ -942,6 +956,13 @@ class RichEventRenderer:
             grid.add_row(Text(f"  {command}", style="agent.info"), Text(purpose))
         self.console.print(grid)
         self.console.print()
+        if not has_key:
+            self.show_message(
+                "To ask questions about the code too, set GEMINI_API_KEY. "
+                "Free key: https://aistudio.google.com/app/apikey",
+                "agent.warning",
+            )
+            self.console.print()
         self.show_message(
             f"Enter sends {self._dot} Ctrl+J adds a line {self._dot} "
             f"Esc stops a reply {self._dot} Ctrl+D exits"

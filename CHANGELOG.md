@@ -44,6 +44,10 @@ Reliability and safety fixes made before release:
 - Fixed finished lines being erased from the screen, and the status bar showing the
   wrong branch after `/oss plan`.
 - GitHub requests reuse one connection and retry failed connects.
+- Patchtrail starts without a Gemini key. Only questions, edits, and
+  `/oss summarize` need one.
+- `/feedback` opens a short GitHub form, and `--version` shows the version.
+- The package is now named `patchtrail` and installs with one `pipx` command.
 - Project scans no longer walk through `node_modules` and similar folders.
 
 This entry describes the prepared source state. It does not mean a Git tag,

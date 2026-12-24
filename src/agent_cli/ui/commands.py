@@ -1,4 +1,8 @@
+import platform
 import re
+from urllib.parse import urlencode
+
+from agent_cli import __version__
 
 
 class CommandUsageError(ValueError):
@@ -49,6 +53,16 @@ def parse_oss_command(text: str) -> tuple[str, dict[str, object]]:
     raise CommandUsageError(OSS_USAGE)
 
 
+FEEDBACK_FORM = "https://github.com/raunakkumar2005/Patchtrail/issues/new"
+
+
+def feedback_url() -> str:
+    """Link to the feedback form with only version details filled in."""
+    setup = f"{platform.system()} {platform.release()}, Python {platform.python_version()}"
+    query = {"template": "feedback.yml", "version": __version__, "setup": setup}
+    return f"{FEEDBACK_FORM}?{urlencode(query)}"
+
+
 COMMAND_META = {
     "/help": "Show every command",
     "/oss": "Open-source tools: find an issue, plan a fix, prepare a PR",
@@ -58,6 +72,7 @@ COMMAND_META = {
     "/tree": "Show the project's folders and files",
     "/theme": "Change colors",
     "/clear": "Clear the screen",
+    "/feedback": "Tell the maintainer what worked and what did not",
     "/exit": "Save the session and exit",
 }
 
@@ -126,6 +141,7 @@ HELP_MARKDOWN = """\
 - `/tree` shows the project's folders and files.
 - `/theme <name>` changes colors: `dark`, `light`, `high-contrast`, or
   `colorblind-safe`.
+- `/feedback` opens a short form on GitHub. Nothing is sent until you submit it.
 - `/clear` clears the screen. `/exit` saves the session and exits.
 
 **Keys**
